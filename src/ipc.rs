@@ -1,15 +1,19 @@
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::mpsc::UnboundedSender;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::ui::{AppEvent, MessageType, Response};
+use crate::state::{MessageType, Response, WindowEntry};
+
+/// Safety limit on a single IPC payload (16 MiB - easily holds 100,000+ windows).
+pub const MAX_IPC_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PENDING_CONNS: usize = 64;
+const PENDING_CONN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Returns the socket path to use.
 /// If `custom` is `Some`, returns it unchanged (used in tests).
@@ -18,127 +22,340 @@ pub fn get_socket_path(custom: Option<&Path>) -> PathBuf {
     if let Some(p) = custom {
         return p.to_owned();
     }
-    let wayland_display = std::env::var("WAYLAND_DISPLAY").unwrap_or("wayland-0".to_owned());
-    let cache_home = std::env::var("XDG_CACHE_HOME").unwrap_or("~/.cache".to_owned());
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
+    let cache_home = std::env::var("XDG_CACHE_HOME").unwrap_or_else(|_| "~/.cache".into());
     let expanded = shellexpand::tilde(&cache_home).into_owned();
     Path::new(&expanded)
         .join("qtile")
         .join(format!("qalttab.{wayland_display}"))
 }
 
-type ParsedMessage = (MessageType, Vec<HashMap<String, String>>, Option<usize>);
+pub type ParsedMessage = (MessageType, Vec<WindowEntry>, Option<usize>);
 
-/// Parse a raw IPC message into its typed components.
+#[derive(Deserialize)]
+struct RawIpcMessage {
+    #[serde(default)]
+    message_type: Option<Value>,
+    windows: Option<Value>,
+    #[serde(default)]
+    focus_index: Option<Value>,
+}
+
+/// Fast path struct used when every window entry is well-formed (normal production case).
+#[derive(Deserialize)]
+struct FastIpcMessage<'a> {
+    message_type: &'a str,
+    windows: Vec<WindowEntry>,
+    #[serde(default)]
+    focus_index: Option<usize>,
+}
+
+/// Parse a raw IPC JSON payload into `(message_type, windows, focus_index)`.
 ///
-/// Returns `(message_type, windows, focus_index)`.
+/// Uses a fast zero-`Value` deserialization path for valid messages (critical for
+/// 500-window payloads) and falls back to tolerant per-item parsing when a payload
+/// contains malformed window entries or non-numeric `focus_index`.
 pub fn parse_ipc_message(data: &[u8]) -> anyhow::Result<ParsedMessage> {
-    let response: Value = serde_json::from_slice(data).with_context(|| {
+    if let Ok(fast) = serde_json::from_slice::<FastIpcMessage<'_>>(data) {
+        let message_type = parse_message_type(fast.message_type)?;
+        return Ok((message_type, fast.windows, fast.focus_index));
+    }
+
+    let raw: RawIpcMessage = serde_json::from_slice(data).with_context(|| {
         format!(
             "Failed to parse JSON ({} bytes): {}",
             data.len(),
-            String::from_utf8_lossy(data)
+            String::from_utf8_lossy(&data[..data.len().min(256)])
         )
     })?;
 
-    let message_type_str = response
-        .get("message_type")
-        .and_then(|v| v.as_str())
+    let message_type_str = raw
+        .message_type
+        .as_ref()
+        .and_then(Value::as_str)
         .context("message_type missing or not a string")?;
+    let message_type = parse_message_type(message_type_str)?;
 
-    let message_type = match message_type_str {
-        "client_focus" => MessageType::ClientFocus,
-        "cycle_windows" => MessageType::CycleWindows,
-        s => anyhow::bail!("MessageType {} not known", s),
-    };
-
-    let windows_val = response.get("windows").context("windows field missing")?;
+    let windows_val = raw.windows.context("windows field missing")?;
     let windows_array = windows_val
         .as_array()
         .context("windows field is not an array")?;
 
-    let mut windows = Vec::new();
+    let mut windows = Vec::with_capacity(windows_array.len());
     for item in windows_array {
-        if let Ok(map) = serde_json::from_value::<HashMap<String, String>>(item.clone()) {
-            windows.push(map);
+        if let Some(obj) = item.as_object()
+            && obj.values().all(Value::is_string)
+            && let Ok(entry) = serde_json::from_value::<WindowEntry>(item.clone())
+        {
+            windows.push(entry);
         } else {
             log::warn!("Skipping malformed window entry: {item}");
         }
     }
 
-    let focus_index = response
-        .get("focus_index")
-        .and_then(|v| v.as_u64())
+    let focus_index = raw
+        .focus_index
+        .as_ref()
+        .and_then(Value::as_u64)
         .map(|v| v as usize);
 
     Ok((message_type, windows, focus_index))
 }
 
-pub async fn listen(
-    tx: UnboundedSender<AppEvent>,
-    ctx: egui::Context,
-    custom_socket_path: Option<&Path>,
-) -> anyhow::Result<()> {
-    let socket_path = get_socket_path(custom_socket_path);
-
-    if let Err(e) = std::fs::remove_file(&socket_path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(e.into());
-    }
-    let listener = UnixListener::bind(&socket_path)?;
-    log::info!(r#"Server listening on {socket_path:?}"#);
-
-    // Accept incoming connections in a loop
-    loop {
-        match listener.accept().await {
-            Ok((stream, _)) => {
-                log::debug!("Accepted new IPC connection");
-                let tx_clone = tx.clone();
-                let ctx_clone = ctx.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = handle_conn(stream, tx_clone, ctx_clone).await {
-                        log::error!("Error handling connection: {e}");
-                    }
-                });
-            }
-            Err(e) => log::error!("Error accepting connection: {e}"),
-        }
+fn parse_message_type(s: &str) -> anyhow::Result<MessageType> {
+    match s {
+        "client_focus" => Ok(MessageType::ClientFocus),
+        "cycle_windows" => Ok(MessageType::CycleWindows),
+        other => anyhow::bail!("MessageType {other} not known"),
     }
 }
 
-pub async fn handle_conn(
-    mut stream: UnixStream,
-    tx: UnboundedSender<AppEvent>,
-    ctx: egui::Context,
-) -> anyhow::Result<()> {
-    let mut buffer = [0; 8192];
-    let bytes_read = stream.read(&mut buffer).await?;
-    log::debug!("Read {} bytes from IPC stream", bytes_read);
-    if bytes_read == 0 {
-        return Ok(());
+/// Incremental O(n) JSON frame detector so both EOF-signaling clients (like Qtile's
+/// `libqtile.ipc.Client.async_send`) and non-EOF clients (that wait for a response
+/// before closing) complete immediately without hanging or re-parsing on every chunk.
+#[derive(Default)]
+struct JsonFrameTracker {
+    started: bool,
+    depth: usize,
+    in_string: bool,
+    escape: bool,
+    complete: bool,
+    invalid_leading: bool,
+}
+
+impl JsonFrameTracker {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.complete || self.invalid_leading {
+                return;
+            }
+            if !self.started {
+                if b.is_ascii_whitespace() {
+                    continue;
+                }
+                if b == b'{' || b == b'[' {
+                    self.started = true;
+                    self.depth = 1;
+                } else {
+                    self.invalid_leading = true;
+                }
+                continue;
+            }
+            if self.in_string {
+                if self.escape {
+                    self.escape = false;
+                } else if b == b'\\' {
+                    self.escape = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.in_string = true,
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    if self.depth == 0 {
+                        self.complete = true;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
-    let slice = &buffer[..bytes_read];
-    log::debug!(
-        "Received IPC message ({} bytes): {}",
-        bytes_read,
-        String::from_utf8_lossy(slice)
-    );
 
-    let (message_type, windows, focus_index) = parse_ipc_message(slice)?;
+    fn is_ready(&self) -> bool {
+        self.complete || self.invalid_leading
+    }
+}
 
-    tx.send(AppEvent::UnixSocketMsg(Response {
-        message_type,
-        windows,
-        focus_index,
-    }))
-    .map_err(|e| anyhow::anyhow!("could not send message to GUI thread: {e}"))?;
+struct PendingConn {
+    seq: u64,
+    stream: UnixStream,
+    buf: Vec<u8>,
+    tracker: JsonFrameTracker,
+    created_at: Instant,
+}
 
-    ctx.request_repaint();
+/// Non-blocking Unix socket IPC server designed for single-threaded `poll()` loops.
+///
+/// Assigns a strictly monotonic `seq` on `accept()` and processes completed messages
+/// in acceptance order so rapid key presses are never dropped or reordered.
+pub struct IpcServer {
+    listener: UnixListener,
+    socket_path: PathBuf,
+    conns: Vec<PendingConn>,
+    next_seq: u64,
+}
 
-    let success = json!({"message": "success"});
-    stream.write_all(success.to_string().as_bytes()).await?;
+impl IpcServer {
+    pub fn bind(custom_socket_path: Option<&Path>) -> anyhow::Result<Self> {
+        let socket_path = get_socket_path(custom_socket_path);
+        if let Some(parent) = socket_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if let Err(e) = std::fs::remove_file(&socket_path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
+        let listener = UnixListener::bind(&socket_path)?;
+        listener.set_nonblocking(true)?;
+        log::info!("Server listening on {socket_path:?}");
+        Ok(Self {
+            listener,
+            socket_path,
+            conns: Vec::new(),
+            next_seq: 1,
+        })
+    }
 
-    Ok(())
+    pub fn listener_fd(&self) -> RawFd {
+        self.listener.as_raw_fd()
+    }
+
+    pub fn client_fds(&self) -> impl Iterator<Item = RawFd> + '_ {
+        self.conns.iter().map(|c| c.stream.as_raw_fd())
+    }
+
+    pub fn has_pending_conns(&self) -> bool {
+        !self.conns.is_empty()
+    }
+
+    /// Accept all currently queued connections and drain readable data from all active
+    /// connections, returning parsed `(seq, Response)` pairs sorted by `seq`.
+    pub fn poll_messages(&mut self) -> Vec<(u64, Response)> {
+        self.accept_all();
+        self.drain_conns()
+    }
+
+    fn accept_all(&mut self) {
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    if let Err(e) = stream.set_nonblocking(true) {
+                        log::error!("Failed to set IPC stream nonblocking: {e}");
+                        continue;
+                    }
+                    if self.conns.len() >= MAX_PENDING_CONNS {
+                        log::warn!("Too many concurrent IPC connections; dropping oldest");
+                        self.conns.remove(0);
+                    }
+                    let seq = self.next_seq;
+                    self.next_seq += 1;
+                    self.conns.push(PendingConn {
+                        seq,
+                        stream,
+                        buf: Vec::with_capacity(4096),
+                        tracker: JsonFrameTracker::default(),
+                        created_at: Instant::now(),
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    log::error!("Error accepting IPC connection: {e}");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn drain_conns(&mut self) -> Vec<(u64, Response)> {
+        let mut ready = Vec::new();
+        let mut chunk = [0u8; 16384];
+        let mut idx = 0;
+
+        let now = Instant::now();
+        while idx < self.conns.len() {
+            if now.saturating_duration_since(self.conns[idx].created_at) > PENDING_CONN_TIMEOUT {
+                log::warn!(
+                    "Dropping stalled IPC connection (seq={})",
+                    self.conns[idx].seq
+                );
+                self.conns.remove(idx);
+                continue;
+            }
+            let mut finished = false;
+            let mut failed = false;
+
+            loop {
+                match self.conns[idx].stream.read(&mut chunk) {
+                    Ok(0) => {
+                        finished = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        let conn = &mut self.conns[idx];
+                        if conn.buf.len() + n > MAX_IPC_PAYLOAD_BYTES {
+                            log::error!(
+                                "IPC payload exceeded {} bytes limit; dropping connection",
+                                MAX_IPC_PAYLOAD_BYTES
+                            );
+                            failed = true;
+                            break;
+                        }
+                        conn.buf.extend_from_slice(&chunk[..n]);
+                        conn.tracker.feed(&chunk[..n]);
+                        if conn.tracker.is_ready() {
+                            finished = true;
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        log::error!("Error reading IPC stream: {e}");
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+
+            if failed {
+                self.conns.swap_remove(idx);
+                continue;
+            }
+
+            if finished {
+                let mut conn = self.conns.remove(idx);
+                if conn.buf.is_empty() {
+                    continue;
+                }
+                match parse_ipc_message(&conn.buf) {
+                    Ok((message_type, windows, focus_index)) => {
+                        let ack = json!({"message": "success"}).to_string();
+                        let _ = conn.stream.write_all(ack.as_bytes());
+                        let _ = conn.stream.shutdown(std::net::Shutdown::Both);
+                        ready.push((
+                            conn.seq,
+                            Response {
+                                message_type,
+                                windows,
+                                focus_index,
+                            },
+                        ));
+                    }
+                    Err(e) => {
+                        log::error!("Error handling connection: {e}");
+                        let _ = conn.stream.shutdown(std::net::Shutdown::Both);
+                    }
+                }
+                continue;
+            }
+
+            idx += 1;
+        }
+
+        ready.sort_by_key(|(seq, _)| *seq);
+        ready
+    }
+}
+
+impl Drop for IpcServer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
 }
 
 #[cfg(test)]
@@ -159,7 +376,7 @@ mod tests {
         let (mt, wins, fi) = msg(json);
         assert_eq!(mt, MessageType::CycleWindows);
         assert_eq!(wins.len(), 1);
-        assert_eq!(wins[0]["name"], "Firefox");
+        assert_eq!(wins[0].name, "Firefox");
         assert_eq!(fi, None);
     }
 
@@ -198,12 +415,11 @@ mod tests {
 
     #[test]
     fn malformed_window_entries_are_skipped() {
-        // One valid entry, one where a value is not a string — the bad one is skipped.
         let json =
             r#"{"message_type":"cycle_windows","windows":[{"id":"1","name":"Term"},{"id":99}]}"#;
         let (_, wins, _) = msg(json);
         assert_eq!(wins.len(), 1);
-        assert_eq!(wins[0]["id"], "1");
+        assert_eq!(wins[0].id, "1");
     }
 
     #[test]
@@ -215,7 +431,7 @@ mod tests {
         ]}"#;
         let (_, wins, _) = msg(json);
         assert_eq!(wins.len(), 3);
-        assert_eq!(wins[1]["class"], "b");
+        assert_eq!(wins[1].class, "b");
     }
 
     #[test]
@@ -246,11 +462,11 @@ mod tests {
         ]}"#;
         let (_, wins, _) = msg(json);
         let w = &wins[0];
-        assert_eq!(w["id"], "42");
-        assert_eq!(w["name"], "Term");
-        assert_eq!(w["class"], "alacritty");
-        assert_eq!(w["group_name"], "coding");
-        assert_eq!(w["group_label"], "\u{e795}");
+        assert_eq!(w.id, "42");
+        assert_eq!(w.name, "Term");
+        assert_eq!(w.class, "alacritty");
+        assert_eq!(w.group_name, "coding");
+        assert_eq!(w.group_label, "\u{e795}");
     }
 
     #[test]
@@ -276,15 +492,6 @@ mod tests {
         let (mt, wins, _) = msg(json);
         assert_eq!(mt, MessageType::ClientFocus);
         assert!(wins.is_empty());
-    }
-
-    #[test]
-    fn extra_fields_inside_window_entry_preserved() {
-        let json =
-            r#"{"message_type":"cycle_windows","windows":[{"id":"7","name":"x","extra":"y"}]}"#;
-        let (_, wins, _) = msg(json);
-        assert_eq!(wins.len(), 1);
-        assert_eq!(wins[0]["extra"], "y");
     }
 
     #[test]
@@ -320,7 +527,18 @@ mod tests {
 
     #[test]
     fn top_level_array_returns_error() {
-        let e = err(r#"[1,2,3]"#);
-        assert!(e.contains("message_type"), "got: {e}");
+        assert!(parse_ipc_message(b"[1,2,3]").is_err());
+    }
+
+    #[test]
+    fn frame_tracker_handles_escaped_braces_in_strings_and_split_chunks() {
+        let payload =
+            br#"{"message_type":"cycle_windows","windows":[{"id":"1","name":"foo \"}\" bar"}]}"#;
+        let mut tracker = JsonFrameTracker::default();
+        for chunk in payload.chunks(7) {
+            assert!(!tracker.is_ready());
+            tracker.feed(chunk);
+        }
+        assert!(tracker.is_ready());
     }
 }

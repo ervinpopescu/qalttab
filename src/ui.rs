@@ -1,29 +1,26 @@
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-};
+use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Sender};
+use std::time::Instant;
 
-use crate::config::{Config, Font, Orientation};
-use anyhow::bail;
-use egui::{
-    Color32, FontData, FontDefinitions, FontFamily, Image, ImageSource, Label, Sense, Stroke, Ui,
-    Vec2,
-};
-use freedesktop_icons::lookup;
+use anyhow::{Context, bail};
 use qtile_client_lib::utils::client::{CallResult, InteractiveCommandClient};
-use serde_json::Value;
-use sysinfo::{Pid, System};
-use tokio::sync::mpsc::unbounded_channel;
+
+use crate::config::Config;
+use crate::ipc::{IpcServer, get_socket_path};
+use crate::qaltd::{AltKeyEvent, AltMonitor};
+use crate::render::{CardRect, Renderer};
+use crate::state::{SwitcherAction, SwitcherState};
+use crate::wayland::{PointerEvent, WaylandOverlay};
+
+pub use crate::render::truncate_window_name;
+pub use crate::state::{AppEvent, MessageType, Response, WindowEntry};
 
 /// Abstraction over the Qtile IPC client.
 ///
-/// The current impl (`IccQtileClient`) wraps the synchronous `QtileClient`
-/// from the framing-support API and is intended to be called from inside
-/// `tokio::task::spawn_blocking`.
-///
-/// TODO(#186): once the framing protocol is stable, make this trait async
-/// and remove the `spawn_blocking` wrappers.
+/// TODO(#186): once the framing protocol is stable, make this trait async.
 pub trait QtileClientTrait: Send + Sync {
     fn call(
         &self,
@@ -50,883 +47,526 @@ impl QtileClientTrait for IccQtileClient {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Response {
-    pub message_type: MessageType,
-    pub windows: Vec<HashMap<String, String>>,
-    pub focus_index: Option<usize>,
+#[derive(Debug)]
+enum QtileCommand {
+    CommitSelection {
+        candidate_wids: Vec<String>,
+        override_focus: bool,
+    },
+    FocusClicked {
+        wid: String,
+        fallback_wids: Vec<String>,
+    },
+    CloseWindow {
+        wid: String,
+    },
 }
 
-#[derive(Debug, Clone)]
-pub enum AppEvent {
-    AltReleased,
-    UnixSocketMsg(Response),
-    OurWindowId(String),
-}
-
-/// Shared state between the tokio event processor and the egui render loop.
-#[derive(Default)]
-pub struct SharedState {
-    pub current_focus_history: Option<Response>,
-    pub is_visible: bool,
-    pub cached_wid: Option<String>,
-    pub last_placed_height: f32,
-    pub last_width: i32,
-    pub last_height: i32,
-    pub focus_index: usize,
-}
-
-pub struct AsyncApp {
-    shared: Arc<Mutex<SharedState>>,
-    config: Config,
-    qtile: Arc<dyn QtileClientTrait>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum MessageType {
-    ClientFocus,
-    CycleWindows,
-    None,
-}
-
-/// Truncate `name` to at most `max_chars` characters, respecting Unicode char boundaries.
-pub fn truncate_window_name(name: &str, max_chars: usize) -> String {
-    if name.chars().count() > max_chars {
-        let upto = name
-            .char_indices()
-            .nth(max_chars)
-            .map(|(i, _)| i)
-            .unwrap_or(name.len());
-        name[..upto].to_string()
+/// Build a safe Python expression for Qtile `eval` that focuses the first still-live
+/// window in `candidate_wids`, guarding against `KeyError` if a window closed mid-switch.
+pub fn build_safe_focus_eval(candidate_wids: &[String], only_if_different: bool) -> Option<String> {
+    let parsed: Vec<u64> = candidate_wids
+        .iter()
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect();
+    if parsed.is_empty() {
+        return None;
+    }
+    let list_literal = parsed
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if only_if_different {
+        Some(format!(
+            "for _wid in [{list_literal}]:\n\
+             \t_w = self.windows_map.get(_wid)\n\
+             \tif _w is not None and _w.group is not None:\n\
+             \t\tif self.current_window is not _w:\n\
+             \t\t\tself.current_screen.set_group(_w.group)\n\
+             \t\t\t_w.group.focus(_w, warp=True)\n\
+             \t\t\t_w.bring_to_front()\n\
+             \t\tbreak"
+        ))
     } else {
-        name.to_string()
+        Some(format!(
+            "for _wid in [{list_literal}]:\n\
+             \t_w = self.windows_map.get(_wid)\n\
+             \tif _w is not None and _w.group is not None:\n\
+             \t\tself.current_screen.set_group(_w.group)\n\
+             \t\t_w.group.focus(_w, warp=True)\n\
+             \t\t_w.bring_to_front()\n\
+             \t\tbreak"
+        ))
     }
 }
 
-impl AsyncApp {
-    pub fn add_font(fonts: &mut FontDefinitions, family: &str, font: &Font) {
-        let font_path = Path::new(&font.path);
-        if Path::exists(font_path) {
-            let bytes = std::fs::read(font_path).unwrap();
-            fonts
-                .font_data
-                .insert(font.name.to_owned(), FontData::from_owned(bytes).into());
-            fonts
-                .families
-                .get_mut(&FontFamily::Name(family.into()))
-                .unwrap()
-                .insert(0, font.name.to_owned());
-        } else {
-            log::warn!(
-                "Font {:?} was not loaded since path {:?} does not exist",
-                font.name,
-                font_path,
-            )
-        }
-    }
-    pub fn add_font_family(fonts: &mut FontDefinitions, font_family_name: &str) {
-        fonts
-            .families
-            .extend([(FontFamily::Name(font_family_name.into()), Vec::new())]);
-    }
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        Self::new_with_client(cc, Arc::new(IccQtileClient))
-    }
-
-    pub fn new_with_client(
-        cc: &eframe::CreationContext<'_>,
-        qtile: Arc<dyn QtileClientTrait>,
-    ) -> Self {
-        let (tx, mut rx) = unbounded_channel::<AppEvent>();
-        let shared = Arc::new(Mutex::new(SharedState::default()));
-
-        // Spawn listeners
-        let tx_socket = tx.clone();
-        let ctx_socket = cc.egui_ctx.clone();
-        tokio::spawn(async move {
-            if let Err(e) = crate::ipc::listen(tx_socket, ctx_socket, None).await {
-                log::error!("Unix socket listener error: {e:?}");
-            }
-        });
-
-        let tx_alt = tx.clone();
-        let ctx_alt = cc.egui_ctx.clone();
-        tokio::spawn(async move {
-            if let Err(e) = crate::qaltd::listen_for_alt_release(tx_alt, ctx_alt).await {
-                log::error!("qaltd listener error: {e:?}");
-            }
-        });
-
-        // Background event processor — runs independently of egui's render loop
-        let qtile_bg = Arc::clone(&qtile);
-        let shared_clone = shared.clone();
-        let ctx_events = cc.egui_ctx.clone();
-        tokio::spawn(async move {
-            #[allow(unused_assignments)]
-            let mut cached_wid: Option<String> = None;
-            let mut cycle_active = false;
-            #[allow(unused_assignments)]
-            let mut pending_hide: Option<tokio::task::JoinHandle<()>> = None;
-
-            // Wait for eframe/winit to initialize to avoid Xwayland/IPC deadlock with Qtile
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-            // First, discover our WID
-            log::debug!("Starting background WID discovery...");
-            loop {
-                let qtile_c = Arc::clone(&qtile_bg);
-                let res = tokio::task::spawn_blocking(move || {
-                    qtile_c.call(
-                        Some(vec![]),
-                        Some("eval".into()),
-                        Some(vec![
-                            r#"__import__("json").dumps(
-                        [
-                            {
-                                "wid": str(self.windows_map[wid].wid),
-                                "name": self.windows_map[wid].name or ""
-                            }
-                            for wid in self.windows_map
-                            if hasattr(self.windows_map[wid], "wid")
-                        ]
-                    )"#
-                            .into(),
-                        ]),
-                    )
-                })
-                .await;
-
-                log::debug!("WID discovery result: {:?}", res);
-                if let Ok(Ok(val)) = res {
-                    let val = match val {
-                        Value::Array(mut a) if a.len() == 2 => a.remove(1),
-                        _ => val,
-                    };
-                    if let Ok(json_str) = serde_json::from_value::<String>(val)
-                        && let Ok(windows) =
-                            serde_json::from_str::<Vec<HashMap<String, String>>>(&json_str)
-                        && let Some(win) = windows
-                            .iter()
-                            .find(|m| m.get("name").map(|s| s.as_str()) == Some("qalttab"))
-                        && let Some(wid) = win.get("wid")
-                    {
-                        log::info!("Discovered our Window ID: {}", wid);
-                        cached_wid = Some(wid.clone());
-                        shared_clone.lock().unwrap().cached_wid = Some(wid.clone());
-                        // Hide off-screen initially
-                        let wid_c = wid.clone();
-                        let qtile_c = Arc::clone(&qtile_bg);
-                        tokio::task::spawn_blocking(move || {
-                            let _ = qtile_c.call(
-                                Some(vec![]),
-                                Some("eval".into()),
-                                Some(vec![format!("self.windows_map[{wid_c}].hide()")]),
-                            );
-                        });
-                        break;
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-
-            // Main event loop — processes events from channel
-            while let Some(event) = rx.recv().await {
-                match event {
-                    AppEvent::AltReleased => {
-                        log::debug!("AltReleased event | cycle_active={}", cycle_active);
-                        if cycle_active {
-                            // Schedule hide after delay — cancelled if new CycleWindows arrives
-                            if let Some(ref handle) = pending_hide
-                                && !handle.is_finished()
-                            {
-                                continue; // still running
-                            }
-                            let shared_hide = shared_clone.clone();
-                            let wid_hide = cached_wid.clone();
-                            let qtile_hide = Arc::clone(&qtile_bg);
-                            pending_hide = Some(tokio::spawn(async move {
-                                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                                log::debug!("Delayed hide executing");
-                                if let Some(wid) = wid_hide {
-                                    let qtile_c = Arc::clone(&qtile_hide);
-                                    tokio::task::spawn_blocking(move || {
-                                        let _ = qtile_c.call(
-                                            Some(vec![]),
-                                            Some("eval".into()),
-                                            Some(vec![format!("self.windows_map[{wid}].hide()")]),
-                                        );
-                                    })
-                                    .await
-                                    .ok();
-                                }
-                                {
-                                    let mut state = shared_hide.lock().unwrap();
-                                    state.is_visible = false;
-                                    state.current_focus_history = None;
-                                    state.last_placed_height = 0.0;
-                                }
-                                let qtile_c = Arc::clone(&qtile_hide);
-                                tokio::task::spawn_blocking(move || {
-                                    let _ = qtile_c.call(
-                                        Some(vec![]),
-                                        Some("fire_user_hook".into()),
-                                        Some(vec!["alt_release".to_owned()]),
-                                    );
-                                })
-                                .await
-                                .ok();
-                            }));
-                            cycle_active = false;
-                        }
-                    }
-                    AppEvent::UnixSocketMsg(response) => {
-                        log::debug!("UnixSocketMsg: {:?}", response.message_type);
-                        match response.message_type {
-                            MessageType::CycleWindows => {
-                                // Cancel pending hide if user pressed tab again
-                                if let Some(handle) = pending_hide.take() {
-                                    handle.abort();
-                                    log::debug!("Cancelled pending hide");
-                                }
-                                cycle_active = true;
-                                let fi = response.focus_index.unwrap_or(0);
-                                {
-                                    let mut state = shared_clone.lock().unwrap();
-                                    state.is_visible = true;
-                                    state.last_placed_height = 0.0;
-                                    state.focus_index = fi;
-                                    state.current_focus_history = Some(response);
-                                }
-                                // Unhide + place centered with last known size
-                                let (w, h) = {
-                                    let st = shared_clone.lock().unwrap();
-                                    let w = if st.last_width > 0 {
-                                        st.last_width
-                                    } else {
-                                        300
-                                    };
-                                    let h = if st.last_height > 0 {
-                                        st.last_height
-                                    } else {
-                                        400
-                                    };
-                                    (w, h)
-                                };
-                                if let Some(wid) = cached_wid.clone() {
-                                    let qtile_c = Arc::clone(&qtile_bg);
-                                    tokio::task::spawn_blocking(move || {
-                                        let _ = qtile_c.call(
-                                            Some(vec![]),
-                                            Some("eval".into()),
-                                            Some(vec![format!(
-                                                "w = self.windows_map[{wid}]; \
-                                                 w.unhide(); \
-                                                 s = self.current_screen; \
-                                                 x = s.dx + (s.dwidth - {w}) // 2; \
-                                                 y = s.dy + (s.dheight - {h}) // 2; \
-                                                 w.place(x, y, {w}, {h}, 0, None); \
-                                                 w.keep_above(); \
-                                                 w.bring_to_front()"
-                                            )]),
-                                        );
-                                    });
-                                }
-                                ctx_events.request_repaint();
-                            }
-                            MessageType::ClientFocus => {
-                                if cycle_active {
-                                    // User clicked a window outside the overlay — cancel cycle and hide
-                                    if let Some(handle) = pending_hide.take() {
-                                        handle.abort();
-                                    }
-                                    cycle_active = false;
-                                    let mut state = shared_clone.lock().unwrap();
-                                    state.is_visible = false;
-                                    state.current_focus_history = Some(response);
-                                    state.last_placed_height = 0.0;
-                                    if let Some(wid) = state.cached_wid.clone() {
-                                        drop(state);
-                                        let qtile_c = Arc::clone(&qtile_bg);
-                                        tokio::task::spawn_blocking(move || {
-                                            let _ = qtile_c.call(
-                                                Some(vec![]),
-                                                Some("eval".into()),
-                                                Some(vec![format!(
-                                                    "self.windows_map[{wid}].hide()"
-                                                )]),
-                                            );
-                                        });
-                                    }
-                                } else {
-                                    let mut state = shared_clone.lock().unwrap();
-                                    state.current_focus_history = Some(response);
-                                }
-                            }
-                            MessageType::None => {}
-                        }
-                        ctx_events.request_repaint();
-                    }
-                    AppEvent::OurWindowId(_) => {
-                        // Handled during WID discovery above
-                    }
-                }
-            }
-        });
-
-        let cfg: Result<Config, confy::ConfyError> = confy::load("qalttab", Some("config"));
-        let mut fonts = FontDefinitions::default();
-        let config = match cfg {
-            Ok(cfg) => {
-                log::debug!("Loaded config: {cfg:#?}");
-                let (cfg_family, cfg_text_fonts) =
-                    (&cfg.fonts.text_font.family_name, &cfg.fonts.text_font.fonts);
-                Self::add_font_family(&mut fonts, cfg_family.as_str());
-                for font in cfg_text_fonts {
-                    Self::add_font(&mut fonts, cfg_family.as_str(), font);
-                }
-                let (cfg_family, cfg_icon_fonts) =
-                    (&cfg.fonts.icon_font.family_name, &cfg.fonts.icon_font.fonts);
-                Self::add_font_family(&mut fonts, cfg_family.as_str());
-                for font in cfg_icon_fonts {
-                    Self::add_font(&mut fonts, cfg_family.as_str(), font);
-                }
-                cfg
-            }
-            Err(e) => {
-                log::debug!("Failed to load config: {e}");
-                let def_cfg = Config::default();
-                let (def_cfg_family, def_cfg_text_fonts) = (
-                    &def_cfg.fonts.text_font.family_name,
-                    &def_cfg.fonts.text_font.fonts,
-                );
-                Self::add_font_family(&mut fonts, def_cfg_family.as_str());
-                for font in def_cfg_text_fonts {
-                    Self::add_font(&mut fonts, def_cfg_family.as_str(), font);
-                }
-                let (def_cfg_icon_family, def_cfg_icon_fonts) = (
-                    &def_cfg.fonts.icon_font.family_name,
-                    &def_cfg.fonts.icon_font.fonts,
-                );
-                Self::add_font_family(&mut fonts, def_cfg_icon_family.as_str());
-                for font in def_cfg_icon_fonts {
-                    Self::add_font(&mut fonts, def_cfg_icon_family.as_str(), font);
-                }
-                def_cfg
-            }
-        };
-        cc.egui_ctx.set_fonts(fonts);
-        egui_extras::install_image_loaders(&cc.egui_ctx);
-        Self {
-            shared,
-            config,
-            qtile,
-        }
-    }
-
-    pub fn find_icon(&self, wm_class: &str) -> Option<PathBuf> {
-        let mut icon_lookup_builder = lookup(wm_class)
-            .with_size(self.config.icons.lookup_icon_size as u16)
-            .with_cache();
-        for theme in &self.config.icons.themes {
-            icon_lookup_builder = icon_lookup_builder.with_theme(theme);
-        }
-
-        icon_lookup_builder.find()
-    }
-
-    pub fn new_image(&self, ui: &mut Ui, path: &str) -> egui::Response {
-        ui.add(
-            Image::new(ImageSource::Uri(format!("file://{path}").into())).max_size(Vec2 {
-                x: self.config.icons.visible_icon_size,
-                y: self.config.icons.visible_icon_size,
-            }),
-        )
-        .interact(Sense::hover())
-    }
-
-    pub fn window_icon(&self, ui: &mut Ui, win: &HashMap<String, String>) -> egui::Response {
-        let wm_class = win.get("class").expect("qtile sends correct format");
-        let lowercase_wm_class = wm_class.to_lowercase();
-        let path = self.find_icon(&lowercase_wm_class);
-        match path {
-            Some(p) => match p.to_str() {
-                Some(p) => self.new_image(ui, p),
-                None => self.new_image(ui, &self.config.icons.default_icon),
-            },
-            None => match self.find_icon(wm_class) {
-                Some(p) => match p.to_str() {
-                    Some(p) => self.new_image(ui, p),
-                    None => self.new_image(ui, &self.config.icons.default_icon),
-                },
-                None => self.new_image(ui, &self.config.icons.default_icon),
-            },
-        }
-    }
-
-    pub fn new_label(&self, ui: &mut Ui, text: &String, font: &egui::FontId) -> egui::Response {
-        ui.add(Label::new(egui::RichText::new(text).font(font.clone())).wrap())
-            .interact(Sense::hover())
-    }
-
-    pub fn window_name(
-        &self,
-        ui: &mut Ui,
-        text_font_id: &egui::FontId,
-        win: &HashMap<String, String>,
-    ) -> egui::Response {
-        let name = truncate_window_name(win.get("name").expect("qtile sends correct format"), 31);
-        self.new_label(ui, &name, text_font_id)
-    }
-
-    pub fn render_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &eframe::egui::Context,
-        windows: &[HashMap<String, String>],
-        is_visible: bool,
-        focus_index: usize,
-    ) {
-        ctx.all_styles_mut(|style| {
-            style.visuals.panel_fill =
-                Color32::from_hex(self.config.colors.bg_color.as_str()).expect("color from hex");
-        });
-
-        let text_font_id = egui::FontId {
-            family: FontFamily::Name(self.config.fonts.text_font.family_name.clone().into()),
-            size: self.config.fonts.text_font.size,
-        };
-        let icon_font_id = egui::FontId {
-            size: self.config.fonts.icon_font.size,
-            family: FontFamily::Name(self.config.fonts.icon_font.family_name.clone().into()),
-        };
-
-        let mut final_width = 0.0;
-        let mut final_height = 0.0;
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.style_mut().visuals.widgets.noninteractive.bg_stroke = Stroke {
-                width: 0.0,
-                color: Color32::from_hex(self.config.colors.text_color.as_str())
-                    .expect("color from hex"),
-            };
-            ui.style_mut().visuals.widgets.noninteractive.fg_stroke = Stroke {
-                width: 0.0,
-                color: Color32::from_hex(self.config.colors.text_color.as_str())
-                    .expect("color from hex"),
-            };
-            ui.style_mut().interaction.selectable_labels = false;
-
-            let render_cards = |ui: &mut egui::Ui| {
-                for (index, win) in windows.iter().enumerate() {
-                    let is_selected = index == focus_index;
-
-                    let bg_color = if is_selected {
-                        Color32::from_hex(&self.config.colors.group_hover_color)
-                            .unwrap_or(Color32::WHITE)
-                            .gamma_multiply(0.15)
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-
-                    let stroke_color = if is_selected
-                        || ui.rect_contains_pointer(ui.available_rect_before_wrap())
-                    {
-                        Color32::from_hex(&self.config.colors.group_hover_color)
-                            .unwrap_or(Color32::WHITE)
-                    } else {
-                        Color32::from_hex(&self.config.colors.normal_group_color)
-                            .unwrap_or(Color32::GRAY)
-                    };
-
-                    let frame = egui::Frame::NONE
-                        .inner_margin(egui::Margin::same(12))
-                        .corner_radius(12)
-                        .stroke(Stroke::new(
-                            self.config.sizes.group_rect_stroke_width,
-                            stroke_color,
-                        ))
-                        .fill(bg_color);
-
-                    let response = frame
-                        .show(ui, |ui| {
-                            // Apply fixed min width if vertical so cards align perfectly
-                            if self.config.ui.orientation == Orientation::Vertical {
-                                ui.set_min_width(self.config.sizes.window_size.width - 24.0);
-                            } else {
-                                ui.set_min_width(self.config.sizes.window_size.width / 1.5);
-                            }
-
-                            ui.horizontal(|ui| {
-                                // Render Icon first
-                                if self.config.ui.items.contains(&crate::config::UiItem::Icon) {
-                                    self.window_icon(ui, win);
-                                    ui.add_space(12.0); // generous gap
-                                }
-
-                                // Render text vertically stacked next to the icon
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 4.0; // tighter text spacing
-
-                                    for item in &self.config.ui.items {
-                                        match item {
-                                            crate::config::UiItem::Icon => {} // Already handled
-                                            crate::config::UiItem::Name => {
-                                                let mut name = win
-                                                    .get("name")
-                                                    .unwrap_or(&String::new())
-                                                    .clone();
-                                                // Truncate to look clean inside cards
-                                                if name.len() > 35 {
-                                                    let upto = name
-                                                        .char_indices()
-                                                        .nth(35)
-                                                        .map(|(i, _)| i)
-                                                        .unwrap_or(name.len());
-                                                    name.truncate(upto);
-                                                    name.push_str("...");
-                                                }
-                                                let base_color = Color32::from_hex(
-                                                    &self.config.colors.text_color,
-                                                )
-                                                .unwrap_or(Color32::GRAY);
-                                                let color = if is_selected {
-                                                    Color32::from_hex(
-                                                        &self.config.colors.group_hover_color,
-                                                    )
-                                                    .unwrap_or(Color32::WHITE)
-                                                } else {
-                                                    base_color
-                                                };
-                                                ui.label(
-                                                    egui::RichText::new(name)
-                                                        .font(text_font_id.clone())
-                                                        .color(color)
-                                                        .strong(),
-                                                );
-                                            }
-                                            crate::config::UiItem::GroupName => {
-                                                let text = win
-                                                    .get("group_name")
-                                                    .cloned()
-                                                    .unwrap_or_default();
-                                                ui.label(
-                                                    egui::RichText::new(text)
-                                                        .font(egui::FontId::new(
-                                                            text_font_id.size * 0.85,
-                                                            text_font_id.family.clone(),
-                                                        ))
-                                                        .color(
-                                                            Color32::from_hex(
-                                                                &self.config.colors.text_color,
-                                                            )
-                                                            .unwrap_or(Color32::GRAY)
-                                                            .gamma_multiply(0.7),
-                                                        ),
-                                                );
-                                            }
-                                            crate::config::UiItem::GroupLabel => {
-                                                let text = win
-                                                    .get("group_label")
-                                                    .cloned()
-                                                    .unwrap_or_default();
-                                                ui.label(
-                                                    egui::RichText::new(text)
-                                                        .font(icon_font_id.clone())
-                                                        .color(
-                                                            Color32::from_hex(
-                                                                &self.config.colors.text_color,
-                                                            )
-                                                            .unwrap_or(Color32::GRAY)
-                                                            .gamma_multiply(0.7),
-                                                        ),
-                                                );
-                                            }
-                                        }
-                                    }
-                                });
-                            });
-                        })
-                        .response
-                        .interact(egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::Crosshair);
-
-                    if response.middle_clicked() {
-                        self.close_window(win);
-                    }
-                    if response.clicked() {
-                        self.focus_window(win);
-                        // Hide window upon click selection
-                        let shared = self.shared.clone();
-                        let mut state = shared.lock().unwrap();
-                        if let Some(wid) = state.cached_wid.clone() {
-                            let qtile_c = Arc::clone(&self.qtile);
-                            tokio::task::spawn_blocking(move || {
-                                let _ = qtile_c.call(
-                                    Some(vec![]),
-                                    Some("eval".into()),
-                                    Some(vec![format!("self.windows_map[{wid}].hide()")]),
-                                );
-                            });
-                        }
-                        state.is_visible = false;
-                        state.current_focus_history = None;
-                        state.last_placed_height = 0.0;
-                    }
-
-                    if index < windows.len() - 1 {
-                        ui.add_space(self.config.sizes.group_spacing);
-                    }
-                }
-            };
-
-            let response = if self.config.ui.orientation == Orientation::Horizontal {
-                ui.horizontal(render_cards).response
-            } else {
-                ui.vertical(render_cards).response
-            };
-
-            final_width = response.rect.width();
-            final_height = response.rect.height();
-        });
-
-        // Compute outer window bounds including margins
-        let padding_x = ctx.global_style().spacing.window_margin.left as f32
-            + ctx.global_style().spacing.window_margin.right as f32;
-        let padding_y = ctx.global_style().spacing.window_margin.top as f32
-            + ctx.global_style().spacing.window_margin.bottom as f32;
-
-        let width = (final_width + padding_x + self.config.sizes.group_rect_stroke_width * 2.0)
-            .max(self.config.sizes.window_size.width) // Ensure we at least hit the configured width
-            .min(1200.0) as i32; // But don't grow infinitely horizontally
-
-        let height = (final_height + padding_y + self.config.sizes.group_rect_stroke_width * 2.0)
-            .min(self.config.sizes.window_size.height) as i32;
-
-        // Only resize/reposition when visible
-        if is_visible {
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                width as f32,
-                height as f32,
-            )));
-            self.resize_and_center(width, height);
-        }
-    }
-
-    pub fn focus_window(&self, win: &HashMap<String, String>) {
-        let wid = win
-            .get("id")
-            .unwrap_or_else(|| panic!("qtile sends correct format {:?}", win.get("id")))
-            .to_string();
-        let qtile = Arc::clone(&self.qtile);
-        tokio::task::spawn_blocking(move || {
-            let _ = qtile.call(
+/// Execute a single `SwitcherAction` Qtile side effect cleanly (also testable with mock client).
+pub fn execute_qtile_action(qtile: &dyn QtileClientTrait, action: &SwitcherAction) {
+    match action {
+        SwitcherAction::CommitSelection {
+            candidate_wids,
+            override_focus,
+        } => {
+            // Always fire `alt_release` so Qtile's hook resets its internal `focus_index = 0`.
+            if let Err(e) = qtile.call(
                 Some(vec![]),
-                Some("eval".into()),
-                Some(vec![format!(
-                    "self.windows_map[{}].focus(); self.windows_map[{}].bring_to_front()",
-                    wid, wid
-                )]),
-            );
-        });
-    }
-
-    pub fn resize_and_center(&self, width: i32, height: i32) {
-        let mut state = self.shared.lock().unwrap();
-        if (state.last_placed_height - height as f32).abs() < 1.0 {
-            return;
+                Some("fire_user_hook".into()),
+                Some(vec!["alt_release".into()]),
+            ) {
+                log::warn!("Qtile fire_user_hook(alt_release) failed: {e}");
+            }
+            // Verify and enforce the exact surviving selected window so closing a window
+            // (including a silent floating window close) can never focus the wrong window.
+            if let Some(expr) = build_safe_focus_eval(candidate_wids, !*override_focus)
+                && let Err(e) = qtile.call(Some(vec![]), Some("eval".into()), Some(vec![expr]))
+            {
+                log::warn!("Qtile focus verification failed: {e}");
+            }
         }
-
-        if let Some(wid) = state.cached_wid.clone() {
-            log::debug!("Resizing window ({wid}) to {width}x{height}");
-            let qtile = Arc::clone(&self.qtile);
-            tokio::task::spawn_blocking(move || {
-                let _ = qtile.call(
-                    Some(vec![]),
-                    Some("eval".into()),
-                    Some(vec![format!(
-                        "s = self.current_screen; \
-                         x = s.dx + (s.dwidth - {width}) // 2; \
-                         y = s.dy + (s.dheight - {height}) // 2; \
-                         self.windows_map[{wid}].place(x, y, {width}, {height}, 0, None); \
-                         self.windows_map[{wid}].keep_above(); \
-                         self.windows_map[{wid}].bring_to_front()"
-                    )]),
-                );
-            });
-            state.last_placed_height = height as f32;
-            state.last_width = width;
-            state.last_height = height;
+        SwitcherAction::FocusClicked { wid, fallback_wids } => {
+            // Reset Qtile's hook `focus_index` so the next Alt+Tab starts cleanly,
+            // then focus the clicked window (falling back if it just closed).
+            if let Err(e) = qtile.call(
+                Some(vec![]),
+                Some("fire_user_hook".into()),
+                Some(vec!["alt_release".into()]),
+            ) {
+                log::warn!("Qtile fire_user_hook(alt_release) failed: {e}");
+            }
+            let mut all = Vec::with_capacity(1 + fallback_wids.len());
+            all.push(wid.clone());
+            all.extend(fallback_wids.iter().cloned());
+            if let Some(expr) = build_safe_focus_eval(&all, false)
+                && let Err(e) = qtile.call(Some(vec![]), Some("eval".into()), Some(vec![expr]))
+            {
+                log::warn!("Qtile focus clicked window failed: {e}");
+            }
         }
-    }
-
-    fn close_window(&self, win: &HashMap<String, String>) {
-        let wid = win.get("id").expect("qtile sends correct format").clone();
-        let qtile = Arc::clone(&self.qtile);
-        tokio::task::spawn_blocking(move || {
-            let _ = qtile.call(
-                Some(vec!["window".to_owned(), wid]),
+        SwitcherAction::CloseWindow { wid } => {
+            if let Err(e) = qtile.call(
+                Some(vec!["window".into(), wid.clone()]),
                 Some("kill".into()),
                 Some(vec![]),
-            );
-        });
+            ) {
+                log::warn!("Qtile kill window {wid} failed: {e}");
+            }
+        }
+        SwitcherAction::Redraw | SwitcherAction::Hide => {}
     }
 }
 
-impl eframe::App for AsyncApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let state = self.shared.lock().unwrap();
-        let is_visible = state.is_visible;
-        let history = state.current_focus_history.clone();
-        let focus_index = state.focus_index;
-        drop(state);
+fn spawn_qtile_worker(qtile: Arc<dyn QtileClientTrait>) -> Sender<QtileCommand> {
+    let (tx, rx) = mpsc::channel::<QtileCommand>();
+    std::thread::Builder::new()
+        .name("qtile-ipc".into())
+        .spawn(move || {
+            while let Ok(cmd) = rx.recv() {
+                let action = match cmd {
+                    QtileCommand::CommitSelection {
+                        candidate_wids,
+                        override_focus,
+                    } => SwitcherAction::CommitSelection {
+                        candidate_wids,
+                        override_focus,
+                    },
+                    QtileCommand::FocusClicked { wid, fallback_wids } => {
+                        SwitcherAction::FocusClicked { wid, fallback_wids }
+                    }
+                    QtileCommand::CloseWindow { wid } => SwitcherAction::CloseWindow { wid },
+                };
+                execute_qtile_action(qtile.as_ref(), &action);
+            }
+        })
+        .expect("failed to spawn qtile-ipc worker thread");
+    tx
+}
 
-        log::debug!(
-            "ui() | visible={} history={}",
-            is_visible,
-            history.is_some()
-        );
-        // Always render if we have history — keeps the buffer populated so
-        // the window has content ready when place() makes it visible.
-        if let Some(history) = history {
-            self.render_ui(
-                ui,
-                &ui.ctx().clone(),
-                &history.windows,
-                is_visible,
-                focus_index,
-            );
+/// Acquire an exclusive non-blocking `flock` next to the IPC socket as a fast,
+/// exact single-instance guard (zero `/proc` scan).
+fn acquire_instance_lock(socket_path: &Path) -> anyhow::Result<File> {
+    if let Some(parent) = socket_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut lock_os = socket_path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = std::path::PathBuf::from(lock_os);
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open lock file {lock_path:?}"))?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        bail!("qalttab already running");
+    }
+    Ok(file)
+}
+
+fn load_config() -> Config {
+    match confy::load("qalttab", Some("config")) {
+        Ok(cfg) => {
+            log::debug!("Loaded config: {cfg:#?}");
+            cfg
         }
-        if is_visible {
-            ui.ctx().request_repaint();
+        Err(e) => {
+            log::debug!("Failed to load config, using defaults: {e}");
+            Config::default()
         }
     }
 }
 
 pub fn run_ui() -> anyhow::Result<()> {
-    let s = System::new_all()?;
-    let qalttab_processes_parents = s
-        .processes_by_exact_name("qalttab".as_ref())
-        .map(|p| p.parent());
-    let mut qalttab_processes_vec = qalttab_processes_parents.collect::<Vec<Option<Pid>>>();
-    qalttab_processes_vec.sort();
-    qalttab_processes_vec.dedup();
-    if qalttab_processes_vec.len() >= 4 {
-        bail!("qalttab already running");
-    };
-    match eframe::run_native(
-        "qalttab",
-        eframe::NativeOptions {
-            viewport: egui::ViewportBuilder {
-                title: Some("qalttab".to_owned()),
-                app_id: Some("qalttab".to_owned()),
-                decorations: Some(false),
-                inner_size: Some(egui::vec2(300.0, 400.0)),
-                visible: Some(false),
-                taskbar: Some(false),
-                title_shown: Some(false),
-                window_level: Some(egui::WindowLevel::AlwaysOnTop),
-                ..egui::ViewportBuilder::default()
-            },
-            ..eframe::NativeOptions::default()
-        },
-        Box::new(|cc| Ok(Box::<AsyncApp>::new(AsyncApp::new(cc)))),
-    ) {
-        Ok(()) => Ok(()),
-        Err(e) => bail!("eframe crashed: {}", e),
+    let socket_path = get_socket_path(None);
+    let _instance_lock = acquire_instance_lock(&socket_path)?;
+
+    let config = load_config();
+    let mut wayland = WaylandOverlay::connect()?;
+    let mut ipc = IpcServer::bind(Some(&socket_path))?;
+    let mut alt_monitor = AltMonitor::spawn();
+    let qtile_tx = spawn_qtile_worker(Arc::new(IccQtileClient));
+
+    let mut state = SwitcherState::new();
+    let mut renderer = Renderer::new(config);
+    renderer.set_output_bounds(wayland.state.output_size);
+    let mut cards: Vec<CardRect> = Vec::new();
+    let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(8);
+
+    loop {
+        // Prepare Wayland read guard before blocking in poll().
+        let read_guard = match wayland.prepare_read()? {
+            Some(g) => Some(g),
+            None => {
+                // Events were already queued; process them immediately without blocking.
+                process_wayland_events(
+                    &mut wayland,
+                    &mut state,
+                    &mut renderer,
+                    &mut cards,
+                    &qtile_tx,
+                )?;
+                continue;
+            }
+        };
+
+        pollfds.clear();
+        let wl_idx = pollfds.len();
+        pollfds.push(libc::pollfd {
+            fd: wayland.raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+
+        let ipc_listener_idx = pollfds.len();
+        pollfds.push(libc::pollfd {
+            fd: ipc.listener_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+
+        let ipc_clients_start = pollfds.len();
+        for fd in ipc.client_fds() {
+            pollfds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let ipc_clients_end = pollfds.len();
+
+        let alt_idx = alt_monitor.raw_fd().map(|fd| {
+            let idx = pollfds.len();
+            pollfds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            idx
+        });
+
+        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            drop(read_guard);
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err).context("poll() failed");
+        }
+
+        // 1. Complete Wayland socket read (must run before dropping guard).
+        let wl_revents = pollfds[wl_idx].revents;
+        if (wl_revents & libc::POLLIN) != 0 {
+            if let Some(guard) = read_guard
+                && let Err(e) = guard.read()
+                && !matches!(
+                    e,
+                    wayland_client::backend::WaylandError::Io(ref io_e)
+                        if io_e.kind() == std::io::ErrorKind::WouldBlock
+                )
+            {
+                return Err(e).context("Wayland display connection lost");
+            }
+            wayland.dispatch_pending()?;
+            wayland.flush()?;
+            renderer.set_output_bounds(wayland.state.output_size);
+        } else {
+            drop(read_guard);
+            if (wl_revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+                bail!("Wayland display hung up");
+            }
+        }
+
+        // 2. Drain IPC messages FIRST so a final Tab press queued right before Alt release
+        //    is always applied before AltReleased commits the selection.
+        let ipc_ready = (pollfds[ipc_listener_idx].revents & libc::POLLIN) != 0
+            || pollfds[ipc_clients_start..ipc_clients_end]
+                .iter()
+                .any(|p| p.revents != 0);
+        if ipc_ready {
+            let now = Instant::now();
+            for (seq, response) in ipc.poll_messages() {
+                let is_client_focus = response.message_type == MessageType::ClientFocus;
+                let actions = state.on_ipc_message(seq, response, now);
+                apply_actions(
+                    &actions,
+                    &state,
+                    &mut renderer,
+                    &mut wayland,
+                    &mut cards,
+                    &qtile_tx,
+                )?;
+
+                // Opportunistically pre-warm a couple of uncached icons on background
+                // client_focus updates so the first Alt+Tab is already warm.
+                if is_client_focus && !state.is_visible {
+                    renderer
+                        .icons
+                        .prewarm(state.windows.iter().take(16).map(|w| w.class.as_str()), 2);
+                }
+            }
+        }
+
+        // 3. Process Alt key events from libinput.
+        if let Some(idx) = alt_idx
+            && pollfds[idx].revents != 0
+        {
+            // Drain any IPC message that arrived simultaneously before acting on Alt release.
+            if ipc.has_pending_conns() {
+                let now = Instant::now();
+                for (seq, response) in ipc.poll_messages() {
+                    let actions = state.on_ipc_message(seq, response, now);
+                    apply_actions(
+                        &actions,
+                        &state,
+                        &mut renderer,
+                        &mut wayland,
+                        &mut cards,
+                        &qtile_tx,
+                    )?;
+                }
+            }
+
+            let now = Instant::now();
+            for ev in alt_monitor.poll_events() {
+                match ev {
+                    AltKeyEvent::Pressed => state.on_alt_pressed(),
+                    AltKeyEvent::Released => {
+                        let actions = state.on_alt_released(now);
+                        apply_actions(
+                            &actions,
+                            &state,
+                            &mut renderer,
+                            &mut wayland,
+                            &mut cards,
+                            &qtile_tx,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        // 4. Process Wayland pointer / surface-closed events.
+        process_wayland_events(
+            &mut wayland,
+            &mut state,
+            &mut renderer,
+            &mut cards,
+            &qtile_tx,
+        )?;
     }
+}
+
+fn process_wayland_events(
+    wayland: &mut WaylandOverlay,
+    state: &mut SwitcherState,
+    renderer: &mut Renderer,
+    cards: &mut Vec<CardRect>,
+    qtile_tx: &Sender<QtileCommand>,
+) -> anyhow::Result<()> {
+    if wayland.state.surface_closed {
+        wayland.state.surface_closed = false;
+        state.is_visible = false;
+        state.selected_wid = None;
+        state.hovered_index = None;
+        cards.clear();
+        renderer.release_surface_memory();
+    }
+
+    if wayland.state.pointer_events.is_empty() {
+        return Ok(());
+    }
+    let events = std::mem::take(&mut wayland.state.pointer_events);
+    for ev in events {
+        match ev {
+            PointerEvent::Move(x, y) => {
+                let hit = cards
+                    .iter()
+                    .find(|c| c.contains(x, y))
+                    .map(|c| c.window_index);
+                if state.on_hover(hit) {
+                    apply_actions(
+                        &[SwitcherAction::Redraw],
+                        state,
+                        renderer,
+                        wayland,
+                        cards,
+                        qtile_tx,
+                    )?;
+                }
+            }
+            PointerEvent::Leave => {
+                if state.on_hover(None) {
+                    apply_actions(
+                        &[SwitcherAction::Redraw],
+                        state,
+                        renderer,
+                        wayland,
+                        cards,
+                        qtile_tx,
+                    )?;
+                }
+            }
+            PointerEvent::LeftClick(x, y) => {
+                if let Some(win_idx) = cards
+                    .iter()
+                    .find(|c| c.contains(x, y))
+                    .map(|c| c.window_index)
+                {
+                    let actions = state.on_click_card(win_idx);
+                    apply_actions(&actions, state, renderer, wayland, cards, qtile_tx)?;
+                }
+            }
+            PointerEvent::MiddleClick(x, y) => {
+                if let Some(win_idx) = cards
+                    .iter()
+                    .find(|c| c.contains(x, y))
+                    .map(|c| c.window_index)
+                {
+                    let actions = state.on_middle_click_card(win_idx);
+                    apply_actions(&actions, state, renderer, wayland, cards, qtile_tx)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_actions(
+    actions: &[SwitcherAction],
+    state: &SwitcherState,
+    renderer: &mut Renderer,
+    wayland: &mut WaylandOverlay,
+    cards: &mut Vec<CardRect>,
+    qtile_tx: &Sender<QtileCommand>,
+) -> anyhow::Result<()> {
+    for action in actions {
+        match action {
+            SwitcherAction::Redraw => {
+                if let Some((plan, pixmap)) =
+                    renderer.render(&state.windows, state.focus_index, state.hovered_index)
+                {
+                    *cards = plan.cards;
+                    wayland.present(pixmap)?;
+                }
+            }
+            SwitcherAction::Hide => {
+                wayland.hide()?;
+                cards.clear();
+                renderer.release_surface_memory();
+            }
+            SwitcherAction::CommitSelection {
+                candidate_wids,
+                override_focus,
+            } => {
+                let _ = qtile_tx.send(QtileCommand::CommitSelection {
+                    candidate_wids: candidate_wids.clone(),
+                    override_focus: *override_focus,
+                });
+            }
+            SwitcherAction::FocusClicked { wid, fallback_wids } => {
+                let _ = qtile_tx.send(QtileCommand::FocusClicked {
+                    wid: wid.clone(),
+                    fallback_wids: fallback_wids.clone(),
+                });
+            }
+            SwitcherAction::CloseWindow { wid } => {
+                let _ = qtile_tx.send(QtileCommand::CloseWindow { wid: wid.clone() });
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Font;
+    use std::sync::Mutex;
 
-    #[test]
-    fn truncate_short_name_unchanged() {
-        assert_eq!(truncate_window_name("hello", 31), "hello");
+    type RecordedCall = (Option<Vec<String>>, Option<String>, Option<Vec<String>>);
+
+    #[derive(Default)]
+    struct MockQtile {
+        calls: Mutex<Vec<RecordedCall>>,
     }
 
-    #[test]
-    fn truncate_at_exact_limit_unchanged() {
-        let name = "a".repeat(31);
-        assert_eq!(truncate_window_name(&name, 31), name);
-    }
-
-    #[test]
-    fn truncate_over_limit() {
-        let name = "a".repeat(40);
-        let result = truncate_window_name(&name, 31);
-        assert_eq!(result.chars().count(), 31);
-        assert_eq!(result, "a".repeat(31));
-    }
-
-    #[test]
-    fn truncate_multibyte_unicode() {
-        // Each emoji is multiple bytes; truncating must respect char boundaries.
-        let name = "😀".repeat(40);
-        let result = truncate_window_name(&name, 10);
-        assert_eq!(result.chars().count(), 10);
-        assert_eq!(result, "😀".repeat(10));
-    }
-
-    #[test]
-    fn truncate_zero_max() {
-        assert_eq!(truncate_window_name("anything", 0), "");
-    }
-
-    #[test]
-    fn add_font_family_inserts_key() {
-        let mut fonts = FontDefinitions::default();
-        AsyncApp::add_font_family(&mut fonts, "my-family");
-        assert!(
-            fonts
-                .families
-                .contains_key(&FontFamily::Name("my-family".into()))
-        );
-    }
-
-    #[test]
-    fn add_font_nonexistent_path_does_not_panic() {
-        let mut fonts = FontDefinitions::default();
-        AsyncApp::add_font_family(&mut fonts, "fam");
-        let font = Font {
-            name: "ghost".to_string(),
-            path: "/nonexistent/path/to/font.ttf".to_string(),
-        };
-        AsyncApp::add_font(&mut fonts, "fam", &font);
-        // Font data should NOT have been inserted.
-        assert!(!fonts.font_data.contains_key("ghost"));
-    }
-
-    #[test]
-    fn add_font_existing_path_inserts_data() {
-        let path = "/etc/hostname";
-        if !std::path::Path::new(path).exists() {
-            return; // skip if unavailable
+    impl QtileClientTrait for MockQtile {
+        fn call(
+            &self,
+            object: Option<Vec<String>>,
+            function: Option<String>,
+            args: Option<Vec<String>>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.calls.lock().unwrap().push((object, function, args));
+            Ok(serde_json::Value::Null)
         }
-        let mut fonts = FontDefinitions::default();
-        AsyncApp::add_font_family(&mut fonts, "fam");
-        let font = Font {
-            name: "fake-font".to_string(),
-            path: path.to_string(),
-        };
-        AsyncApp::add_font(&mut fonts, "fam", &font);
-        assert!(fonts.font_data.contains_key("fake-font"));
-        assert!(
-            fonts
-                .families
-                .get(&FontFamily::Name("fam".into()))
-                .unwrap()
-                .contains(&"fake-font".to_string())
-        );
     }
 
     #[test]
-    fn shared_state_default() {
-        let s = SharedState::default();
-        assert!(!s.is_visible);
-        assert!(s.cached_wid.is_none());
-        assert_eq!(s.focus_index, 0);
-        assert!(s.current_focus_history.is_none());
+    fn commit_selection_fires_alt_release_and_verifies_surviving_wid() {
+        let mock = MockQtile::default();
+        execute_qtile_action(
+            &mock,
+            &SwitcherAction::CommitSelection {
+                candidate_wids: vec!["30".into(), "40".into(), "10".into()],
+                override_focus: true,
+            },
+        );
+        let calls = mock.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1.as_deref(), Some("fire_user_hook"));
+        assert_eq!(calls[1].1.as_deref(), Some("eval"));
+        let expr = &calls[1].2.as_ref().unwrap()[0];
+        assert!(expr.contains("[30, 40, 10]"), "got: {expr}");
+        assert!(expr.contains("windows_map.get(_wid)"), "got: {expr}");
+    }
+
+    #[test]
+    fn safe_focus_eval_filters_non_numeric_wids() {
+        let expr = build_safe_focus_eval(&["not-a-num".into(), "42".into()], false).unwrap();
+        assert!(expr.contains("[42]"));
+        assert!(!expr.contains("not-a-num"));
+        assert!(build_safe_focus_eval(&["bad".into()], false).is_none());
     }
 }
