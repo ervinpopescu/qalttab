@@ -1,5 +1,9 @@
 pub mod args;
 pub mod config;
+pub mod icons;
 pub mod ipc;
 pub mod qaltd;
+pub mod render;
+pub mod state;
 pub mod ui;
+pub mod wayland;
