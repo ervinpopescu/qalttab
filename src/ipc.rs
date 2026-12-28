@@ -16,18 +16,62 @@ const MAX_PENDING_CONNS: usize = 64;
 const PENDING_CONN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Returns the socket path to use.
-/// If `custom` is `Some`, returns it unchanged (used in tests).
-/// Otherwise derives the default from `$XDG_CACHE_HOME` and `$WAYLAND_DISPLAY`.
+/// If `custom` is `Some`, returns it unchanged (used in tests and `--socket`).
+/// Otherwise derives the default from `$XDG_CACHE_HOME` and display environment.
 pub fn get_socket_path(custom: Option<&Path>) -> PathBuf {
     if let Some(p) = custom {
         return p.to_owned();
     }
-    let wayland_display = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
+    let display = std::env::var("WAYLAND_DISPLAY")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "macos".into()
+            } else {
+                "wayland-0".into()
+            }
+        });
     let cache_home = std::env::var("XDG_CACHE_HOME").unwrap_or_else(|_| "~/.cache".into());
     let expanded = shellexpand::tilde(&cache_home).into_owned();
     Path::new(&expanded)
         .join("qtile")
-        .join(format!("qalttab.{wayland_display}"))
+        .join(format!("qalttab.{display}"))
+}
+
+/// Maximum size of a trigger acknowledgment reply from the daemon.
+const MAX_TRIGGER_ACK_BYTES: usize = 4096;
+
+/// Send a lightweight trigger message (`cycle_next`, `cycle_prev`, `commit`, `cancel`)
+/// to a running `qalttab` instance and validate its JSON success acknowledgment.
+pub fn send_trigger(socket_path: &Path, message_type: &str) -> anyhow::Result<()> {
+    let mut stream = UnixStream::connect(socket_path)
+        .with_context(|| format!("failed to connect to qalttab socket {socket_path:?}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let payload = json!({ "message_type": message_type }).to_string();
+    stream.write_all(payload.as_bytes())?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+
+    let mut ack = Vec::with_capacity(64);
+    let mut limited = stream.take((MAX_TRIGGER_ACK_BYTES + 1) as u64);
+    limited.read_to_end(&mut ack)?;
+    if ack.len() > MAX_TRIGGER_ACK_BYTES {
+        anyhow::bail!("qalttab daemon reply exceeded {MAX_TRIGGER_ACK_BYTES} bytes");
+    }
+    if ack.is_empty() {
+        anyhow::bail!("qalttab daemon closed connection without acknowledgment");
+    }
+    let parsed: Value = serde_json::from_slice(&ack).with_context(|| {
+        format!(
+            "invalid qalttab daemon acknowledgment: {}",
+            String::from_utf8_lossy(&ack)
+        )
+    })?;
+    if parsed.get("message").and_then(Value::as_str) != Some("success") {
+        anyhow::bail!("qalttab daemon rejected trigger {message_type:?}: {parsed}");
+    }
+    Ok(())
 }
 
 pub type ParsedMessage = (MessageType, Vec<WindowEntry>, Option<usize>);
@@ -76,6 +120,13 @@ pub fn parse_ipc_message(data: &[u8]) -> anyhow::Result<ParsedMessage> {
         .context("message_type missing or not a string")?;
     let message_type = parse_message_type(message_type_str)?;
 
+    if matches!(
+        message_type,
+        MessageType::CycleNext | MessageType::CyclePrev | MessageType::Commit | MessageType::Cancel
+    ) {
+        return Ok((message_type, Vec::new(), None));
+    }
+
     let windows_val = raw.windows.context("windows field missing")?;
     let windows_array = windows_val
         .as_array()
@@ -106,6 +157,10 @@ fn parse_message_type(s: &str) -> anyhow::Result<MessageType> {
     match s {
         "client_focus" => Ok(MessageType::ClientFocus),
         "cycle_windows" => Ok(MessageType::CycleWindows),
+        "cycle_next" => Ok(MessageType::CycleNext),
+        "cycle_prev" => Ok(MessageType::CyclePrev),
+        "commit" => Ok(MessageType::Commit),
+        "cancel" => Ok(MessageType::Cancel),
         other => anyhow::bail!("MessageType {other} not known"),
     }
 }
@@ -540,5 +595,59 @@ mod tests {
             tracker.feed(chunk);
         }
         assert!(tracker.is_ready());
+    }
+
+    #[test]
+    fn parses_lightweight_trigger_messages_without_windows_field() {
+        for (wire, expected) in [
+            ("cycle_next", MessageType::CycleNext),
+            ("cycle_prev", MessageType::CyclePrev),
+            ("commit", MessageType::Commit),
+            ("cancel", MessageType::Cancel),
+        ] {
+            let json = format!(r#"{{"message_type":"{wire}"}}"#);
+            let (mt, wins, fi) = msg(&json);
+            assert_eq!(mt, expected);
+            assert!(wins.is_empty());
+            assert_eq!(fi, None);
+        }
+    }
+
+    #[test]
+    fn send_trigger_validates_ack_and_rejects_empty_or_error_reply() {
+        let sock = std::env::temp_dir().join(format!(
+            "qalttab_trigger_ack_test_{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            let mut req = Vec::new();
+            // 1. Silent close -> must error.
+            let (mut s1, _) = listener.accept().unwrap();
+            req.clear();
+            let _ = s1.read_to_end(&mut req);
+            drop(s1);
+            // 2. Non-success reply -> must error.
+            let (mut s2, _) = listener.accept().unwrap();
+            req.clear();
+            let _ = s2.read_to_end(&mut req);
+            let _ = s2.write_all(br#"{"message":"error"}"#);
+            let _ = s2.shutdown(std::net::Shutdown::Both);
+            // 3. Valid success ack -> must succeed.
+            let (mut s3, _) = listener.accept().unwrap();
+            req.clear();
+            let _ = s3.read_to_end(&mut req);
+            let _ = s3.write_all(br#"{"message":"success"}"#);
+            let _ = s3.shutdown(std::net::Shutdown::Both);
+        });
+
+        assert!(send_trigger(&sock, "cycle_next").is_err());
+        assert!(send_trigger(&sock, "cycle_next").is_err());
+        assert!(send_trigger(&sock, "cycle_next").is_ok());
+
+        srv.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
     }
 }

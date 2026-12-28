@@ -4,11 +4,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdout, Command, Stdio};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AltKeyEvent {
-    Pressed,
-    Released,
-}
+pub use crate::state::AltKeyEvent;
 
 pub fn is_alt_release_event(line: &str) -> bool {
     parse_alt_event(line) == Some(AltKeyEvent::Released)

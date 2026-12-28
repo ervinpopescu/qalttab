@@ -27,13 +27,7 @@ pub const MOD_SHIFT: u32 = 1 << 0;
 pub const MOD_ALT: u32 = 1 << 3;
 const MAX_KEYMAP_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum PointerEvent {
-    Move(f32, f32),
-    Leave,
-    LeftClick(f32, f32),
-    MiddleClick(f32, f32),
-}
+pub use crate::state::PointerEvent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyEvent {
