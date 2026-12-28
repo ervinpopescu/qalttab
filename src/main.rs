@@ -7,7 +7,7 @@ fn main() -> anyhow::Result<()> {
         .with_colors(true)
         .env()
         .init()?;
-    let _args: Args = Args::parse();
+    let args: Args = Args::parse();
 
-    qalttab::ui::run_ui()
+    qalttab::ui::run_ui_with_args(&args)
 }

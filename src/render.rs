@@ -1,5 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "macos"))]
 use std::process::Command;
 
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
@@ -20,7 +21,10 @@ const TITLE_MAX_LINES: usize = 2;
 const FOOTER_HEIGHT: f32 = 22.0;
 const MAX_GLYPH_CACHE: usize = 2048;
 const MAX_FALLBACK_FONTS: usize = 6;
+const MAX_FALLBACK_FONT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_OVERSIZED_FALLBACK_LRU: usize = 2;
 
+#[cfg(not(target_os = "macos"))]
 const FALLBACK_SYSTEM_FONTS: &[&str] = &[
     "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
@@ -33,6 +37,19 @@ const FALLBACK_SYSTEM_FONTS: &[&str] = &[
     "/usr/share/fonts/noto/NotoSans-Regular.ttf",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+];
+
+#[cfg(target_os = "macos")]
+const FALLBACK_SYSTEM_FONTS: &[&str] = &[
+    "/System/Library/Fonts/Helvetica.ttc",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/System/Library/Fonts/HelveticaNeue.ttc",
+    "/System/Library/Fonts/Menlo.ttc",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+    "/System/Library/Fonts/Apple Symbols.ttf",
+    "/System/Library/Fonts/SFNS.ttf",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -102,10 +119,17 @@ pub struct FontAtlas {
     text_fonts: Vec<Vec<u8>>,
     icon_fonts: Vec<Vec<u8>>,
     fallback_fonts: Vec<Vec<u8>>,
+    fallback_font_bytes: usize,
+    max_fallback_font_bytes: usize,
+    fallback_coverage: Vec<(PathBuf, Vec<(u32, u32)>)>,
+    oversized_fallback_lru: VecDeque<(PathBuf, Vec<u8>)>,
+    fallback_candidate_paths: Vec<PathBuf>,
     loaded_fallback_paths: HashSet<PathBuf>,
-    static_fallback_idx: usize,
+    unreadable_fallback_paths: HashSet<PathBuf>,
     fc_blocks_checked: HashSet<u32>,
     cache: HashMap<(FontSlot, char, u16), GlyphBitmap>,
+    #[cfg(test)]
+    fallback_disk_reads: usize,
 }
 
 impl FontAtlas {
@@ -131,10 +155,17 @@ impl FontAtlas {
             text_fonts,
             icon_fonts,
             fallback_fonts: Vec::new(),
+            fallback_font_bytes: 0,
+            max_fallback_font_bytes: MAX_FALLBACK_FONT_BYTES,
+            fallback_coverage: Vec::new(),
+            oversized_fallback_lru: VecDeque::new(),
+            fallback_candidate_paths: FALLBACK_SYSTEM_FONTS.iter().map(PathBuf::from).collect(),
             loaded_fallback_paths,
-            static_fallback_idx: 0,
+            unreadable_fallback_paths: HashSet::new(),
             fc_blocks_checked: HashSet::new(),
             cache: HashMap::with_capacity(256),
+            #[cfg(test)]
+            fallback_disk_reads: 0,
         }
     }
 
@@ -194,41 +225,142 @@ impl FontAtlas {
         rasterize_tofu_box(size_px)
     }
 
-    fn load_fallback_for_char(&mut self, ch: char, size_px: f32) -> Option<GlyphBitmap> {
-        if self.fallback_fonts.len() >= MAX_FALLBACK_FONTS {
-            return None;
+    fn read_fallback_file(&mut self, path: &Path) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        {
+            self.fallback_disk_reads += 1;
+        }
+        std::fs::read(path).ok()
+    }
+
+    /// Cache a readable fallback font in RAM when within the byte/count cap, or else record
+    /// its compact Unicode coverage ranges so future unsupported glyphs never reread it.
+    /// When `keep_if_oversized` is true, also retain the bytes in the bounded oversized LRU so
+    /// subsequent uncached glyphs from the same large collection avoid full-file rereads.
+    fn cache_fallback_font(&mut self, path: PathBuf, bytes: Vec<u8>, keep_if_oversized: bool) {
+        if Face::parse(&bytes, 0).is_err() {
+            self.unreadable_fallback_paths.insert(path);
+            return;
+        }
+        if self.fallback_fonts.len() < MAX_FALLBACK_FONTS
+            && self.fallback_font_bytes.saturating_add(bytes.len()) <= self.max_fallback_font_bytes
+        {
+            self.fallback_font_bytes += bytes.len();
+            self.fallback_fonts.push(bytes);
+            self.loaded_fallback_paths.insert(path);
+        } else if let Some(ranges) = extract_font_coverage(&bytes) {
+            self.fallback_coverage.push((path.clone(), ranges));
+            self.loaded_fallback_paths.insert(path.clone());
+            if keep_if_oversized {
+                self.cache_oversized_fallback(path, bytes);
+            }
+        } else {
+            self.unreadable_fallback_paths.insert(path);
+        }
+    }
+
+    fn cache_oversized_fallback(&mut self, path: PathBuf, bytes: Vec<u8>) {
+        if let Some(pos) = self
+            .oversized_fallback_lru
+            .iter()
+            .position(|(p, _)| *p == path)
+        {
+            self.oversized_fallback_lru.remove(pos);
+        } else if self.oversized_fallback_lru.len() >= MAX_OVERSIZED_FALLBACK_LRU {
+            self.oversized_fallback_lru.pop_front();
+        }
+        self.oversized_fallback_lru.push_back((path, bytes));
+    }
+
+    fn rasterize_from_oversized_fallback(
+        &mut self,
+        path: &Path,
+        ch: char,
+        size_px: f32,
+    ) -> Option<GlyphBitmap> {
+        if let Some(pos) = self
+            .oversized_fallback_lru
+            .iter()
+            .position(|(p, _)| p.as_path() == path)
+        {
+            let entry = self.oversized_fallback_lru.remove(pos)?;
+            self.oversized_fallback_lru.push_back(entry);
+            let (_, bytes) = self.oversized_fallback_lru.back()?;
+            return rasterize_from_font_bytes(bytes, ch, size_px);
         }
 
-        while self.static_fallback_idx < FALLBACK_SYSTEM_FONTS.len() {
-            let path = PathBuf::from(FALLBACK_SYSTEM_FONTS[self.static_fallback_idx]);
-            self.static_fallback_idx += 1;
-            if self.loaded_fallback_paths.contains(&path) || !path.is_file() {
+        let bytes = self.read_fallback_file(path)?;
+        let glyph = rasterize_from_font_bytes(&bytes, ch, size_px);
+        if glyph.is_some() {
+            self.cache_oversized_fallback(path.to_path_buf(), bytes);
+        }
+        glyph
+    }
+
+    /// Release reusable oversized fallback font buffers when the overlay hides while keeping
+    /// compact Unicode coverage ranges and rasterized glyph bitmaps warm.
+    pub fn release_oversized_fallbacks(&mut self) {
+        self.oversized_fallback_lru.clear();
+    }
+
+    fn load_fallback_for_char(&mut self, ch: char, size_px: f32) -> Option<GlyphBitmap> {
+        // 1. Check compact coverage tables for previously indexed oversized fallback fonts
+        //    so unsupported glyphs trigger zero disk reads and supported glyphs reuse the
+        //    bounded LRU source instead of rereading large collections per character.
+        for idx in 0..self.fallback_coverage.len() {
+            if coverage_contains(&self.fallback_coverage[idx].1, ch) {
+                let path = self.fallback_coverage[idx].0.clone();
+                if let Some(glyph) = self.rasterize_from_oversized_fallback(&path, ch, size_px) {
+                    return Some(glyph);
+                }
+            }
+        }
+
+        // 2. Scan uninspected static candidate fonts once, caching either bytes (within the
+        //    memory cap) or coverage ranges before checking the next candidate.
+        let candidate_count = self.fallback_candidate_paths.len();
+        for idx in 0..candidate_count {
+            let path = self.fallback_candidate_paths[idx].clone();
+            if self.loaded_fallback_paths.contains(&path)
+                || self.unreadable_fallback_paths.contains(&path)
+            {
                 continue;
             }
-            if let Ok(bytes) = std::fs::read(&path)
-                && let Some(glyph) = rasterize_from_font_bytes(&bytes, ch, size_px)
-            {
-                self.loaded_fallback_paths.insert(path);
-                self.fallback_fonts.push(bytes);
+            if !path.is_file() {
+                self.unreadable_fallback_paths.insert(path);
+                continue;
+            }
+            let Some(bytes) = self.read_fallback_file(&path) else {
+                self.unreadable_fallback_paths.insert(path);
+                continue;
+            };
+            let glyph = rasterize_from_font_bytes(&bytes, ch, size_px);
+            self.cache_fallback_font(path, bytes, glyph.is_some());
+            if let Some(glyph) = glyph {
                 return Some(glyph);
             }
         }
 
-        // One-shot fc-match probe per 128-codepoint block so missing scripts (Greek,
-        // CJK, Cyrillic, etc.) find the right installed system font without per-char forks.
+        // 3. One-shot fc-match probe per 128-codepoint block so missing scripts (Greek,
+        //    CJK, Cyrillic, etc.) find the right installed system font without per-char forks.
         let block = (ch as u32) >> 7;
         if !self.fc_blocks_checked.insert(block) {
             return None;
         }
         let path = query_fc_match_for_char(ch)?;
-        if self.loaded_fallback_paths.contains(&path) || !path.is_file() {
+        if self.loaded_fallback_paths.contains(&path)
+            || self.unreadable_fallback_paths.contains(&path)
+            || !path.is_file()
+        {
             return None;
         }
-        let bytes = std::fs::read(&path).ok()?;
-        let glyph = rasterize_from_font_bytes(&bytes, ch, size_px)?;
-        self.loaded_fallback_paths.insert(path);
-        self.fallback_fonts.push(bytes);
-        Some(glyph)
+        let Some(bytes) = self.read_fallback_file(&path) else {
+            self.unreadable_fallback_paths.insert(path);
+            return None;
+        };
+        let glyph = rasterize_from_font_bytes(&bytes, ch, size_px);
+        self.cache_fallback_font(path, bytes, glyph.is_some());
+        glyph
     }
 
     /// Pre-rasterize printable ASCII glyphs at the configured text sizes so the very
@@ -391,6 +523,52 @@ impl FontAtlas {
     }
 }
 
+fn extract_font_coverage(font_bytes: &[u8]) -> Option<Vec<(u32, u32)>> {
+    let face_count = ttf_parser::fonts_in_collection(font_bytes).unwrap_or(1);
+    let mut codepoints = Vec::new();
+    let mut parsed_any = false;
+    for face_idx in 0..face_count {
+        let Ok(face) = Face::parse(font_bytes, face_idx) else {
+            continue;
+        };
+        parsed_any = true;
+        if let Some(cmap) = face.tables().cmap {
+            for subtable in cmap.subtables {
+                if !subtable.is_unicode() {
+                    continue;
+                }
+                subtable.codepoints(|cp| {
+                    if subtable.glyph_index(cp).is_some_and(|g| g.0 != 0) {
+                        codepoints.push(cp);
+                    }
+                });
+            }
+        }
+    }
+    if !parsed_any {
+        return None;
+    }
+    codepoints.sort_unstable();
+    codepoints.dedup();
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for cp in codepoints {
+        if let Some(last) = ranges.last_mut()
+            && cp <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(cp);
+            continue;
+        }
+        ranges.push((cp, cp));
+    }
+    Some(ranges)
+}
+
+fn coverage_contains(ranges: &[(u32, u32)], ch: char) -> bool {
+    let cp = ch as u32;
+    let idx = ranges.partition_point(|&(start, _)| start <= cp);
+    idx > 0 && cp <= ranges[idx - 1].1
+}
+
 fn rasterize_from_font_bytes(font_bytes: &[u8], ch: char, size_px: f32) -> Option<GlyphBitmap> {
     let face_count = ttf_parser::fonts_in_collection(font_bytes).unwrap_or(1);
     for face_idx in 0..face_count {
@@ -476,6 +654,7 @@ fn rasterize_from_font_bytes(font_bytes: &[u8], ch: char, size_px: f32) -> Optio
     None
 }
 
+#[cfg(not(target_os = "macos"))]
 fn query_fc_match_for_char(ch: char) -> Option<PathBuf> {
     let pattern = format!(":charset={:x}", ch as u32);
     let output = Command::new("fc-match")
@@ -492,6 +671,11 @@ fn query_fc_match_for_char(ch: char) -> Option<PathBuf> {
     } else {
         Some(PathBuf::from(trimmed))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn query_fc_match_for_char(_ch: char) -> Option<PathBuf> {
+    None
 }
 
 /// Crisp hollow rectangle outline rendered when no installed font provides a glyph.
@@ -691,6 +875,88 @@ pub struct CardRect {
 impl CardRect {
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+/// Stable pointer hit target tagged with the painted layout generation it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HitTarget {
+    pub wid: String,
+    pub layout_gen: u64,
+}
+
+/// Binds pointer hit-testing strictly to the last painted frame and tracks layout
+/// generations so unpainted updates never swap the hit map and stale destructive clicks
+/// (generated before a layout change or queued across a layout change) are discarded.
+#[derive(Debug, Default)]
+pub struct FrameHitMap {
+    pending_cards: Option<Vec<(CardRect, String)>>,
+    painted_cards: Vec<(CardRect, String)>,
+    painted_layout_gen: u64,
+    layout_changed_at: f64,
+}
+
+impl FrameHitMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stage a frame's hit map without altering the currently displayed hit map until paint.
+    pub fn stage_frame(&mut self, cards: Vec<(CardRect, String)>) {
+        self.pending_cards = Some(cards);
+    }
+
+    /// Commit the staged frame when it is actually painted on screen at `now_uptime`.
+    /// Hover-only redraws (identical card geometry and window IDs) keep the existing
+    /// layout generation and timestamp so clicks are not falsely invalidated.
+    pub fn commit_painted_frame(&mut self, now_uptime: f64) {
+        if let Some(next_cards) = self.pending_cards.take() {
+            let layout_changed = next_cards != self.painted_cards;
+            self.painted_cards = next_cards;
+            if layout_changed {
+                self.painted_layout_gen = self.painted_layout_gen.saturating_add(1);
+                self.layout_changed_at = now_uptime;
+            }
+        }
+    }
+
+    /// Clear both staged and painted hit maps when the overlay hides.
+    pub fn clear(&mut self, now_uptime: f64) {
+        self.pending_cards = None;
+        if !self.painted_cards.is_empty() {
+            self.painted_cards.clear();
+            self.painted_layout_gen = self.painted_layout_gen.saturating_add(1);
+            self.layout_changed_at = now_uptime;
+        }
+    }
+
+    /// Hit-test `(x, y)` against the currently painted frame. Rejects events whose hardware
+    /// timestamp predates the latest painted layout change.
+    pub fn hit_test(&self, x: f32, y: f32, event_timestamp: f64) -> Option<HitTarget> {
+        if event_timestamp > 0.0 && event_timestamp < self.layout_changed_at {
+            return None;
+        }
+        self.painted_cards
+            .iter()
+            .find(|(rect, _)| rect.contains(x, y))
+            .map(|(_, wid)| HitTarget {
+                wid: wid.clone(),
+                layout_gen: self.painted_layout_gen,
+            })
+    }
+
+    /// Validate a destructive click (`MiddleClick`) against the currently painted layout
+    /// generation and ensure no unpainted layout change is pending.
+    pub fn accepts_destructive_click(&self, target: &HitTarget) -> bool {
+        if target.layout_gen != self.painted_layout_gen {
+            return false;
+        }
+        if let Some(ref pending) = self.pending_cards
+            && *pending != self.painted_cards
+        {
+            return false;
+        }
+        self.painted_cards.iter().any(|(_, wid)| wid == &target.wid)
     }
 }
 
@@ -1273,9 +1539,11 @@ impl Renderer {
         Some((plan, self.pixmap.as_ref()?))
     }
 
-    /// Release the backing pixmap buffer when idle to minimize resident memory.
+    /// Release the backing pixmap buffer and transient oversized fallback font buffers when idle
+    /// to minimize resident memory.
     pub fn release_surface_memory(&mut self) {
         self.pixmap = None;
+        self.fonts.release_oversized_fallbacks();
     }
 }
 
@@ -1397,6 +1665,35 @@ mod tests {
             a: 255,
         };
 
+        // Query an unmapped codepoint BEFORE Greek so fallback discovery must not
+        // permanently skip static candidate fonts after a single miss.
+        let tofu = rasterize_tofu_box(18.0);
+        let missing_glyph = atlas.get_glyph(FontSlot::Text, '\u{10FFFD}', 18.0).clone();
+        assert_eq!(
+            missing_glyph.alpha, tofu.alpha,
+            "unmapped glyph must render the fallback tofu box"
+        );
+        let reads_after_first_miss = atlas.fallback_disk_reads;
+
+        // A second distinct unsupported codepoint must NOT reread cached candidate fonts.
+        let missing_glyph_2 = atlas.get_glyph(FontSlot::Text, '\u{10FFFC}', 18.0).clone();
+        assert_eq!(missing_glyph_2.alpha, tofu.alpha);
+        assert_eq!(
+            atlas.fallback_disk_reads, reads_after_first_miss,
+            "second unsupported glyph must not reread static candidate fonts from disk"
+        );
+
+        let alpha_glyph = atlas.get_glyph(FontSlot::Text, 'Α', 18.0).clone();
+        assert!(
+            alpha_glyph.alpha.iter().any(|&a| a > 0),
+            "Greek glyph must have visible pixels"
+        );
+        assert_ne!(
+            (alpha_glyph.width, alpha_glyph.height, &alpha_glyph.alpha),
+            (tofu.width, tofu.height, &tofu.alpha),
+            "Greek glyph must render a real glyph from fallback font, not the tofu box"
+        );
+
         let mut pm_greek = Pixmap::new(140, 40).unwrap();
         atlas.draw_text(
             &mut pm_greek,
@@ -1437,6 +1734,150 @@ mod tests {
             .filter(|p| p[3] > 0)
             .count();
         assert!(box_pixels > 0, "unmapped glyph must draw a visible box");
+    }
+
+    #[test]
+    fn memory_capped_fallback_uses_coverage_cache_without_rereading_on_misses() {
+        let mut cfg = Config::default();
+        cfg.fonts.text_font.fonts = Vec::new();
+        cfg.fonts.icon_font.fonts = Vec::new();
+        let mut atlas = FontAtlas::from_config(&cfg);
+        atlas.text_fonts = vec![Vec::new()];
+        atlas.loaded_fallback_paths.clear();
+        // Force 0-byte RAM cap so all readable fallback fonts index via compact coverage only.
+        atlas.max_fallback_font_bytes = 0;
+
+        let tofu = rasterize_tofu_box(18.0);
+        let m1 = atlas.get_glyph(FontSlot::Text, '\u{10FFFD}', 18.0).clone();
+        assert_eq!(m1.alpha, tofu.alpha);
+        assert!(
+            atlas.fallback_fonts.is_empty(),
+            "memory cap must prevent retaining oversized font buffers in RAM"
+        );
+        assert!(
+            atlas.oversized_fallback_lru.is_empty(),
+            "unsupported miss scan must not retain oversized font buffers in the LRU"
+        );
+        let reads_after_index = atlas.fallback_disk_reads;
+
+        // Repeated unsupported glyphs hit coverage ranges in RAM with zero disk reads.
+        let m2 = atlas.get_glyph(FontSlot::Text, '\u{10FFFC}', 18.0).clone();
+        assert_eq!(m2.alpha, tofu.alpha);
+        assert_eq!(
+            atlas.fallback_disk_reads, reads_after_index,
+            "unsupported glyph must not reread coverage-indexed fonts from disk"
+        );
+
+        // Supported Greek glyphs match coverage: first glyph loads the oversized fallback into the
+        // bounded LRU source (at most 1 disk read), and subsequent distinct uncached glyphs reuse
+        // it with zero additional disk reads.
+        let greek = atlas.get_glyph(FontSlot::Text, 'Α', 18.0).clone();
+        assert!(greek.alpha.iter().any(|&a| a > 0));
+        assert_ne!(
+            (greek.width, greek.height, &greek.alpha),
+            (tofu.width, tofu.height, &tofu.alpha),
+            "coverage-indexed fallback must still render real glyphs"
+        );
+        let reads_after_first_supported = atlas.fallback_disk_reads;
+        assert!(
+            reads_after_first_supported <= reads_after_index + 1,
+            "first supported glyph should require at most one disk read"
+        );
+        assert!(
+            atlas.oversized_fallback_lru.len() <= MAX_OVERSIZED_FALLBACK_LRU,
+            "oversized fallback LRU must remain bounded"
+        );
+
+        for ch in ['Β', 'Γ', 'Δ', 'Ω'] {
+            let g = atlas.get_glyph(FontSlot::Text, ch, 18.0).clone();
+            assert!(g.alpha.iter().any(|&a| a > 0));
+            assert_ne!(
+                (g.width, g.height, &g.alpha),
+                (tofu.width, tofu.height, &tofu.alpha),
+                "distinct supported glyph {ch} must render a real glyph"
+            );
+        }
+        assert_eq!(
+            atlas.fallback_disk_reads, reads_after_first_supported,
+            "subsequent distinct uncached supported glyphs must reuse the bounded LRU font source without rereading from disk"
+        );
+
+        atlas.release_oversized_fallbacks();
+        assert!(atlas.oversized_fallback_lru.is_empty());
+    }
+
+    #[test]
+    fn frame_hit_map_binds_to_painted_frame_and_discards_stale_destructive_clicks() {
+        let card0 = CardRect {
+            window_index: 0,
+            x: 10.0,
+            y: 10.0,
+            w: 200.0,
+            h: 40.0,
+        };
+        let card1 = CardRect {
+            window_index: 1,
+            x: 10.0,
+            y: 60.0,
+            w: 200.0,
+            h: 40.0,
+        };
+
+        let mut map = FrameHitMap::new();
+        // Staged frame is NOT active for hit-testing until paint commits it.
+        map.stage_frame(vec![(card0, "10".into()), (card1, "20".into())]);
+        assert!(
+            map.hit_test(20.0, 20.0, 100.0).is_none(),
+            "hit map must not be published before paint"
+        );
+
+        // Commit frame 1 at t = 100.0.
+        map.commit_painted_frame(100.0);
+        let hit_win10 = map
+            .hit_test(20.0, 20.0, 100.1)
+            .expect("painted frame must hit-test");
+        assert_eq!(hit_win10.wid, "10");
+        assert!(map.accepts_destructive_click(&hit_win10));
+
+        // Hover-only redraw with identical cards preserves layout generation and timestamp.
+        map.stage_frame(vec![(card0, "10".into()), (card1, "20".into())]);
+        assert!(map.accepts_destructive_click(&hit_win10));
+        map.commit_painted_frame(100.2);
+        assert!(map.accepts_destructive_click(&hit_win10));
+        assert_eq!(
+            map.hit_test(20.0, 20.0, 100.15).map(|t| t.wid),
+            Some("10".into())
+        );
+
+        // MRU wake stages a layout shift (window 10 closed -> window 20 shifts into card0),
+        // NOT painted yet: displayed hit map still reports "10", while destructive clicks are held.
+        map.stage_frame(vec![(card0, "20".into())]);
+        assert_eq!(
+            map.hit_test(20.0, 20.0, 100.3).map(|t| t.wid),
+            Some("10".into()),
+            "unpainted layout update must not swap the displayed hit map"
+        );
+        assert!(
+            !map.accepts_destructive_click(&hit_win10),
+            "destructive click must be discarded while a layout-changing frame is pending"
+        );
+
+        // Paint commits the shifted layout at t = 100.5.
+        map.commit_painted_frame(100.5);
+        // Click generated at t = 100.4 (before the shifted layout painted) must be discarded.
+        assert!(
+            map.hit_test(20.0, 20.0, 100.4).is_none(),
+            "click predating painted layout change must not hit newly shifted window 20"
+        );
+        // Earlier captured target from generation 1 is also rejected as stale.
+        assert!(!map.accepts_destructive_click(&hit_win10));
+
+        // Fresh click at t = 100.6 on the new painted frame hits window 20 cleanly.
+        let hit_win20 = map
+            .hit_test(20.0, 20.0, 100.6)
+            .expect("fresh click after paint must hit new card");
+        assert_eq!(hit_win20.wid, "20");
+        assert!(map.accepts_destructive_click(&hit_win20));
     }
 
     #[test]

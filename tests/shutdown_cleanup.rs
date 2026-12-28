@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};

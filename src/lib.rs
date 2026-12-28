@@ -2,8 +2,13 @@ pub mod args;
 pub mod config;
 pub mod icons;
 pub mod ipc;
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(target_os = "linux")]
 pub mod qaltd;
+pub mod qtile_rs;
 pub mod render;
 pub mod state;
 pub mod ui;
+#[cfg(target_os = "linux")]
 pub mod wayland;

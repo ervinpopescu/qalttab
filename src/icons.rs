@@ -80,6 +80,7 @@ impl IconCache {
         let loaded = self
             .find_icon_path(wm_class)
             .and_then(|p| decode_icon_file(&p, self.visible_px))
+            .or_else(|| self.load_platform_icon(wm_class))
             .map(Arc::new);
 
         if self.cache.len() >= MAX_CACHED_ICONS {
@@ -155,6 +156,26 @@ impl IconCache {
         }
 
         None
+    }
+
+    fn load_platform_icon(&self, wm_class: &str) -> Option<Pixmap> {
+        #[cfg(target_os = "macos")]
+        {
+            if wm_class.is_empty() {
+                return None;
+            }
+            let app_bundle = find_macos_app_bundle(wm_class)?;
+            if let Some(pm) = crate::macos::render_file_icon(&app_bundle, self.visible_px) {
+                return Some(pm);
+            }
+            find_icon_inside_app_bundle(&app_bundle)
+                .and_then(|icon_path| decode_icon_file(&icon_path, self.visible_px))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = wm_class;
+            None
+        }
     }
 
     fn find_in_theme_exact(&self, theme: &str, name: &str) -> Option<PathBuf> {
@@ -278,19 +299,113 @@ fn discover_data_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
         push_unique(&mut pixmap_dirs, xdg_data_home.join("pixmaps"));
     }
 
-    let xdg_dirs =
-        std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-    for entry in xdg_dirs.split(':').filter(|s| !s.is_empty()) {
-        let base = PathBuf::from(entry);
-        push_unique(&mut icon_dirs, base.join("icons"));
-        push_unique(&mut pixmap_dirs, base.join("pixmaps"));
+    #[cfg(target_os = "linux")]
+    {
+        let xdg_dirs =
+            std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+        for entry in xdg_dirs.split(':').filter(|s| !s.is_empty()) {
+            let base = PathBuf::from(entry);
+            push_unique(&mut icon_dirs, base.join("icons"));
+            push_unique(&mut pixmap_dirs, base.join("pixmaps"));
+        }
+
+        // Always include /usr/share as final fallback even if XDG_DATA_DIRS omits it.
+        push_unique(&mut icon_dirs, PathBuf::from("/usr/share/icons"));
+        push_unique(&mut pixmap_dirs, PathBuf::from("/usr/share/pixmaps"));
     }
 
-    // Always include /usr/share as final fallback even if XDG_DATA_DIRS omits it.
-    push_unique(&mut icon_dirs, PathBuf::from("/usr/share/icons"));
-    push_unique(&mut pixmap_dirs, PathBuf::from("/usr/share/pixmaps"));
-
     (icon_dirs, pixmap_dirs)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_app_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+        PathBuf::from("/System/Applications/Utilities"),
+        PathBuf::from("/System/Library/CoreServices"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(PathBuf::from(home).join("Applications"));
+    }
+    dirs.into_iter().filter(|d| d.is_dir()).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn find_macos_app_bundle(wm_class: &str) -> Option<PathBuf> {
+    if wm_class.ends_with(".app") {
+        let direct = PathBuf::from(wm_class);
+        if direct.is_dir() {
+            return Some(direct);
+        }
+    }
+
+    if wm_class.contains('.')
+        && let Some(bundle_path) = crate::macos::find_app_by_bundle_id(wm_class)
+    {
+        return Some(bundle_path);
+    }
+
+    let mut candidates = vec![wm_class.trim().trim_end_matches(".app")];
+    if let Some((_, tail)) = wm_class.rsplit_once('.')
+        && !tail.is_empty()
+    {
+        candidates.push(tail);
+    }
+
+    let app_dirs = macos_app_dirs();
+    for dir in &app_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("app") || !path.is_dir() {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if candidates
+                .iter()
+                .any(|cand| stem.eq_ignore_ascii_case(cand))
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn find_icon_inside_app_bundle(app_bundle: &Path) -> Option<PathBuf> {
+    let resources = app_bundle.join("Contents/Resources");
+    if !resources.is_dir() {
+        return None;
+    }
+
+    // Only check explicit `.icns` files as a fallback when `NSWorkspace` fails.
+    for name in ["AppIcon.icns", "app.icns", "icon.icns"] {
+        let candidate = resources.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(&resources) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("icns"))
+                && path.is_file()
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 fn load_default_icon(path_str: &str, size: u32) -> Option<Arc<Pixmap>> {
@@ -315,7 +430,67 @@ pub fn decode_icon_file(path: &Path, target_px: u32) -> Option<Pixmap> {
     match ext.as_str() {
         "svg" | "svgz" => decode_svg_bytes(&bytes, target_px),
         "png" => decode_png_bytes(&bytes, target_px),
-        _ => decode_svg_bytes(&bytes, target_px).or_else(|| decode_png_bytes(&bytes, target_px)),
+        "icns" => decode_icns_bytes(&bytes, target_px),
+        _ => decode_svg_bytes(&bytes, target_px)
+            .or_else(|| decode_png_bytes(&bytes, target_px))
+            .or_else(|| decode_icns_bytes(&bytes, target_px)),
+    }
+}
+
+/// Extract and decode the best-fitting PNG entry from an Apple `.icns` container.
+pub fn decode_icns_bytes(bytes: &[u8], target_px: u32) -> Option<Pixmap> {
+    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 8 || &bytes[0..4] != b"icns" {
+        return None;
+    }
+    let declared_len = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let total_len = declared_len.min(bytes.len());
+    let mut offset = 8usize;
+    let mut best_ge: Option<(u32, &[u8])> = None;
+    let mut best_lt: Option<(u32, &[u8])> = None;
+
+    while offset + 8 <= total_len {
+        let tag = &bytes[offset..offset + 4];
+        let chunk_len = u32::from_be_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        if chunk_len < 8 || offset + chunk_len > total_len {
+            break;
+        }
+        let payload = &bytes[offset + 8..offset + chunk_len];
+        offset += chunk_len;
+
+        if payload.len() >= 24 && &payload[0..8] == PNG_MAGIC {
+            let dim = icns_tag_size(tag).unwrap_or_else(|| {
+                u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]])
+            });
+            if dim >= target_px {
+                if best_ge.is_none_or(|(best_d, _)| dim < best_d) {
+                    best_ge = Some((dim, payload));
+                }
+            } else if best_lt.is_none_or(|(best_d, _)| dim > best_d) {
+                best_lt = Some((dim, payload));
+            }
+        }
+    }
+
+    let chosen = best_ge.or(best_lt).map(|(_, data)| data)?;
+    decode_png_bytes(chosen, target_px)
+}
+
+fn icns_tag_size(tag: &[u8]) -> Option<u32> {
+    match tag {
+        b"icp4" => Some(16),
+        b"icp5" | b"ic11" => Some(32),
+        b"icp6" | b"ic12" => Some(64),
+        b"ic07" => Some(128),
+        b"ic08" | b"ic13" => Some(256),
+        b"ic09" | b"ic14" => Some(512),
+        b"ic10" => Some(1024),
+        _ => None,
     }
 }
 
@@ -429,14 +604,22 @@ mod tests {
         };
         let cache = IconCache::with_dirs(&cfg, vec![root.clone()], Vec::new());
 
+        let canonical =
+            |p: Option<PathBuf>| p.map(|path| std::fs::canonicalize(&path).unwrap_or(path));
+        let expected_alacritty = canonical(Some(alacritty_svg));
+        let expected_nautilus = canonical(Some(nautilus_svg));
+
         assert_eq!(
-            cache.find_icon_path("alacritty"),
-            Some(alacritty_svg.clone())
+            canonical(cache.find_icon_path("alacritty")),
+            expected_alacritty
         );
-        assert_eq!(cache.find_icon_path("ALACRITTY"), Some(alacritty_svg));
         assert_eq!(
-            cache.find_icon_path("org.gnome.nautilus"),
-            Some(nautilus_svg)
+            canonical(cache.find_icon_path("ALACRITTY")),
+            expected_alacritty
+        );
+        assert_eq!(
+            canonical(cache.find_icon_path("org.gnome.nautilus")),
+            expected_nautilus
         );
 
         let _ = std::fs::remove_dir_all(&root);
@@ -459,5 +642,54 @@ mod tests {
                 .contains_key("definitely-no-such-app-class-12345")
         );
         assert!(cache.cache["definitely-no-such-app-class-12345"].is_none());
+    }
+
+    #[test]
+    fn decode_icns_bytes_extracts_embedded_png_chunk() {
+        // Build a valid 2x2 RGBA PNG in memory, wrap it in an `icns` container.
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer
+                .write_image_data(&[
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+                ])
+                .unwrap();
+        }
+        let chunk_len = (8 + png_bytes.len()) as u32;
+        let total_len = 8 + chunk_len;
+        let mut icns = Vec::with_capacity(total_len as usize);
+        icns.extend_from_slice(b"icns");
+        icns.extend_from_slice(&total_len.to_be_bytes());
+        icns.extend_from_slice(b"ic12");
+        icns.extend_from_slice(&chunk_len.to_be_bytes());
+        icns.extend_from_slice(&png_bytes);
+
+        let pm = decode_icns_bytes(&icns, 32).expect("icns with PNG chunk must decode");
+        assert_eq!(pm.width(), 32);
+        assert_eq!(pm.height(), 32);
+        assert!(pm.data().iter().any(|&b| b > 0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_app_bundle_icon_lookup_and_cache_works() {
+        let cfg = IconConfig {
+            themes: vec![],
+            lookup_icon_size: 32.0,
+            visible_icon_size: 36.0,
+            default_icon: "./assets/default.svg".into(),
+        };
+        let mut cache = IconCache::with_dirs(&cfg, vec![], vec![]);
+        let icon = cache
+            .get_or_load("com.apple.finder")
+            .expect("Finder icon should resolve on macOS");
+        assert_eq!(icon.width(), 36);
+        assert_eq!(icon.height(), 36);
+        assert!(icon.data().iter().any(|&b| b > 0));
+        assert!(cache.cache["com.apple.finder"].is_some());
     }
 }

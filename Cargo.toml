@@ -5,12 +5,11 @@ edition = "2024"
 
 [dependencies]
 anyhow = { version = "1.0" }
-clap = { version = "4.6", features = ["derive", "string"] }
+clap = { version = "4.6", features = ["derive", "env", "string"] }
 confy = { version = "2", default-features = false, features = ["yaml_conf"] }
 libc = { version = "0.2" }
 log = { version = "0.4" }
 png = { version = "0.18" }
-qtile-cmd-client = { git = "https://github.com/ervinpopescu/qtile-cmd-client" }
 resvg = { version = "0.50", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }
@@ -18,5 +17,60 @@ shellexpand = "3.1.2"
 simple_logger = { version = "5" }
 tiny-skia = { version = "0.12" }
 ttf-parser = { version = "0.19" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+qtile-cmd-client = { git = "https://github.com/ervinpopescu/qtile-cmd-client" }
 wayland-client = { version = "0.31" }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6" }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "NSApplication",
+    "NSBitmapImageRep",
+    "NSColor",
+    "NSEvent",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "NSPanel",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSTrackingArea",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "CFData",
+    "CFDate",
+    "CFMachPort",
+    "CFRunLoop",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "CGBitmapContext",
+    "CGColorSpace",
+    "CGContext",
+    "CGDataProvider",
+    "CGEvent",
+    "CGEventTypes",
+    "CGGeometry",
+    "CGImage",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "NSArray",
+    "NSData",
+    "NSDate",
+    "NSGeometry",
+    "NSObject",
+    "NSProcessInfo",
+    "NSRunLoop",
+    "NSString",
+    "NSThread",
+    "NSURL",
+    "objc2-core-foundation",
+] }
