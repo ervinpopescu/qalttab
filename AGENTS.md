@@ -16,7 +16,7 @@ qalttab is a Qtile alt-tab switcher overlay supporting Linux Wayland (`zwlr_laye
 
 **Data flow:**
 
-1. **`ipc.rs`** - Non-blocking Unix socket server at `$XDG_CACHE_HOME/qtile/qalttab.<display>` (`$WAYLAND_DISPLAY` on Linux, `macos` fallback on macOS). Streams arbitrarily large JSON payloads (up to 16 MiB) in strict acceptance order (`seq`) for both `alttab_hooks` payloads (`cycle_windows`, `client_focus`) and lightweight `qtile-rs` triggers (`cycle_next`, `cycle_prev`, `commit`, `cancel`).
+1. **`ipc.rs`** - Non-blocking Unix socket server at `$XDG_CACHE_HOME/qtile/qalttab.<display>`. It uses `$WAYLAND_DISPLAY` when set, with `wayland-0` and `macos` as the Linux and macOS defaults. It accepts JSON payloads up to 16 MiB and sorts ready messages by connection sequence number. It handles `alttab_hooks` payloads (`cycle_windows`, `client_focus`) and `qtile-rs` triggers (`cycle_next`, `cycle_prev`, `commit`, `cancel`).
 
 2. **`qtile_rs.rs`** - Direct JSON IPC client (`[selectors, name, args, kwargs, lifted]` with half-close write and `[status, result]` EOF response; no `marshal`, `eval`, or `fire_user_hook`), `subscribe` NDJSON event stream (`client_managed`, `client_focus`, `client_killed`, `layout_change`) with automatic reconnect and snapshot re-sync, and pure `MruTracker`.
 

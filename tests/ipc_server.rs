@@ -2,100 +2,110 @@ use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use qalttab::ipc::IpcServer;
 use qalttab::ui::{MessageType, Response};
 use serde_json::json;
 
-fn temp_sock(name: &str) -> PathBuf {
-    let path =
-        std::env::temp_dir().join(format!("qalttab_test_{}_{name}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    path
+struct TestServer {
+    path: PathBuf,
+    responses: mpsc::Receiver<(u64, Response)>,
+    stop: mpsc::Sender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
-fn spawn_test_server(
-    path: PathBuf,
-) -> (
-    mpsc::Receiver<(u64, Response)>,
-    Arc<AtomicBool>,
-    std::thread::JoinHandle<()>,
-) {
-    let mut server = IpcServer::bind(Some(&path)).expect("bind ipc server");
-    let (tx, rx) = mpsc::channel();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_clone = Arc::clone(&stop);
-
-    let handle = std::thread::spawn(move || {
-        while !stop_clone.load(Ordering::Relaxed) {
-            for msg in server.poll_messages() {
-                if tx.send(msg).is_err() {
-                    return;
+impl TestServer {
+    fn start(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("qalttab_test_{}_{name}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut server = IpcServer::bind(Some(&path)).expect("bind ipc server");
+        let (tx, responses) = mpsc::channel();
+        let (stop, worker_stop) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            while worker_stop.recv_timeout(Duration::from_millis(1))
+                == Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                for msg in server.poll_messages() {
+                    if tx.send(msg).is_err() {
+                        return;
+                    }
                 }
             }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    });
+        });
 
-    (rx, stop, handle)
+        Self {
+            path,
+            responses,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn send_payload(&self, payload: &[u8], shutdown_write: bool) -> String {
+        let mut stream = UnixStream::connect(&self.path).expect("connect ipc");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(payload).expect("write payload");
+        if shutdown_write {
+            stream.shutdown(Shutdown::Write).expect("shutdown write");
+        }
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp);
+        String::from_utf8_lossy(&resp).into_owned()
+    }
 }
 
-fn send_payload(path: &PathBuf, payload: &[u8], shutdown_write: bool) -> String {
-    let mut stream = UnixStream::connect(path).expect("connect ipc");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    stream.write_all(payload).expect("write payload");
-    if shutdown_write {
-        stream.shutdown(Shutdown::Write).expect("shutdown write");
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Err(panic) = self.worker.take().unwrap().join()
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(panic);
+        }
     }
-    let mut resp = Vec::new();
-    let _ = stream.read_to_end(&mut resp);
-    String::from_utf8_lossy(&resp).into_owned()
 }
 
 #[test]
 fn server_handles_client_focus() {
-    let path = temp_sock("focus");
-    let (rx, stop, handle) = spawn_test_server(path.clone());
+    let server = TestServer::start("focus");
 
     let raw =
         serde_json::to_vec(&json!({ "message_type": "client_focus", "windows": [] })).unwrap();
     // Non-EOF client (waits for reply without calling shutdown).
-    let resp = send_payload(&path, &raw, false);
+    let resp = server.send_payload(&raw, false);
     assert!(resp.contains("success"), "got: {resp}");
 
-    let (_seq, msg) = rx.recv_timeout(Duration::from_secs(1)).expect("no event");
+    let (_seq, msg) = server
+        .responses
+        .recv_timeout(Duration::from_secs(1))
+        .expect("no event");
     assert_eq!(msg.message_type, MessageType::ClientFocus);
-
-    stop.store(true, Ordering::Relaxed);
-    handle.join().unwrap();
 }
 
 #[test]
 fn server_handles_cycle_windows() {
-    let path = temp_sock("cycle");
-    let (rx, stop, handle) = spawn_test_server(path.clone());
+    let server = TestServer::start("cycle");
 
     let raw =
         serde_json::to_vec(&json!({ "message_type": "cycle_windows", "windows": [] })).unwrap();
-    let resp = send_payload(&path, &raw, true);
+    let resp = server.send_payload(&raw, true);
     assert!(resp.contains("success"), "got: {resp}");
 
-    let (_seq, msg) = rx.recv_timeout(Duration::from_secs(1)).expect("no event");
+    let (_seq, msg) = server
+        .responses
+        .recv_timeout(Duration::from_secs(1))
+        .expect("no event");
     assert_eq!(msg.message_type, MessageType::CycleWindows);
-
-    stop.store(true, Ordering::Relaxed);
-    handle.join().unwrap();
 }
 
 #[test]
 fn server_handles_500_windows_over_60kb_both_eof_and_non_eof() {
-    let path = temp_sock("500wins");
-    let (rx, stop, handle) = spawn_test_server(path.clone());
+    let server = TestServer::start("500wins");
 
     let wins: Vec<_> = (0..500)
         .map(|i| {
@@ -121,26 +131,25 @@ fn server_handles_500_windows_over_60kb_both_eof_and_non_eof() {
     );
 
     for shutdown_write in [true, false] {
-        let resp = send_payload(&path, &raw, shutdown_write);
+        let resp = server.send_payload(&raw, shutdown_write);
         assert!(
             resp.contains("success"),
             "shutdown_write={shutdown_write} failed: {resp}"
         );
-        let (_seq, msg) = rx.recv_timeout(Duration::from_secs(2)).expect("no event");
+        let (_seq, msg) = server
+            .responses
+            .recv_timeout(Duration::from_secs(2))
+            .expect("no event");
         assert_eq!(msg.message_type, MessageType::CycleWindows);
         assert_eq!(msg.windows.len(), 500);
         assert_eq!(msg.focus_index, Some(345));
         assert_eq!(msg.windows[499].id, "599");
     }
-
-    stop.store(true, Ordering::Relaxed);
-    handle.join().unwrap();
 }
 
 #[test]
 fn server_handles_rapid_sequential_messages_without_loss_or_reordering() {
-    let path = temp_sock("seq");
-    let (rx, stop, handle) = spawn_test_server(path.clone());
+    let server = TestServer::start("seq");
 
     let count = 25usize;
     let started = Instant::now();
@@ -151,13 +160,14 @@ fn server_handles_rapid_sequential_messages_without_loss_or_reordering() {
             "windows": [{ "id": i.to_string(), "name": format!("W{i}"), "class": "kitty" }]
         }))
         .unwrap();
-        let resp = send_payload(&path, &raw, true);
+        let resp = server.send_payload(&raw, true);
         assert!(resp.contains("success"), "msg {i} failed: {resp}");
     }
 
     let mut prev_seq = 0u64;
     for i in 0..count {
-        let (seq, msg) = rx
+        let (seq, msg) = server
+            .responses
             .recv_timeout(Duration::from_secs(2))
             .expect("missing rapid message");
         assert!(seq > prev_seq, "sequence must strictly increase");
@@ -165,7 +175,4 @@ fn server_handles_rapid_sequential_messages_without_loss_or_reordering() {
         assert_eq!(msg.focus_index, Some(i));
     }
     assert!(started.elapsed() < Duration::from_secs(2));
-
-    stop.store(true, Ordering::Relaxed);
-    handle.join().unwrap();
 }

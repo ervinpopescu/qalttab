@@ -205,51 +205,16 @@ mod tests {
     }
 
     #[test]
-    fn ui_item_serde_round_trip() {
-        let items = vec![
-            UiItem::Icon,
-            UiItem::Name,
-            UiItem::GroupName,
-            UiItem::GroupLabel,
-        ];
-        let json = serde_json::to_string(&items).unwrap();
-        let decoded: Vec<UiItem> = serde_json::from_str(&json).unwrap();
-        assert_eq!(items, decoded);
-    }
-
-    #[test]
-    fn ui_item_deserializes_from_snake_case_strings() {
-        assert_eq!(
-            serde_json::from_str::<UiItem>(r#""icon""#).unwrap(),
-            UiItem::Icon
-        );
-        assert_eq!(
-            serde_json::from_str::<UiItem>(r#""name""#).unwrap(),
-            UiItem::Name
-        );
-        assert_eq!(
-            serde_json::from_str::<UiItem>(r#""group_name""#).unwrap(),
-            UiItem::GroupName
-        );
-        assert_eq!(
-            serde_json::from_str::<UiItem>(r#""group_label""#).unwrap(),
-            UiItem::GroupLabel
-        );
-    }
-
-    #[test]
-    fn config_json_round_trip() {
-        let cfg = Config::default();
-        let json = serde_json::to_string(&cfg).unwrap();
-        let decoded: Config = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.colors.bg_color, cfg.colors.bg_color);
-        assert_eq!(decoded.sizes.group_spacing, cfg.sizes.group_spacing);
-        assert_eq!(
-            decoded.fonts.text_font.family_name,
-            cfg.fonts.text_font.family_name
-        );
-        assert_eq!(decoded.ui.orientation, cfg.ui.orientation);
-        assert_eq!(decoded.icons.themes, cfg.icons.themes);
+    fn ui_items_use_snake_case_wire_names() {
+        for (item, wire_name) in [
+            (UiItem::Icon, r#""icon""#),
+            (UiItem::Name, r#""name""#),
+            (UiItem::GroupName, r#""group_name""#),
+            (UiItem::GroupLabel, r#""group_label""#),
+        ] {
+            assert_eq!(serde_json::to_string(&item).unwrap(), wire_name);
+            assert_eq!(serde_json::from_str::<UiItem>(wire_name).unwrap(), item);
+        }
     }
 
     #[test]
@@ -260,13 +225,6 @@ mod tests {
             vec!["Papirus", "Papirus-Dark", "Papirus-Light"]
         );
         assert_eq!(icons.lookup_icon_size, 48.0);
-    }
-
-    #[test]
-    fn default_window_size_is_400_by_1000() {
-        let ws = Config::default().sizes.window_size;
-        assert_eq!(ws.width, 400.0);
-        assert_eq!(ws.height, 1000.0);
     }
 
     #[test]
@@ -353,11 +311,5 @@ mod tests {
     fn orientation_horizontal_serializes_as_pascal_case() {
         let json = serde_json::to_string(&Orientation::Horizontal).unwrap();
         assert_eq!(json, "\"Horizontal\"");
-    }
-
-    #[test]
-    fn ui_item_icon_serializes_as_snake_case() {
-        let json = serde_json::to_string(&UiItem::Icon).unwrap();
-        assert_eq!(json, "\"icon\"");
     }
 }

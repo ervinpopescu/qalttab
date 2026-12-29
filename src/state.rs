@@ -36,7 +36,6 @@ pub enum MessageType {
     CyclePrev,
     Commit,
     Cancel,
-    None,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,13 +71,6 @@ pub struct Response {
     pub message_type: MessageType,
     pub windows: Vec<WindowEntry>,
     pub focus_index: Option<usize>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AppEvent {
-    AltPressed,
-    AltReleased,
-    UnixSocketMsg { seq: u64, response: Response },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,7 +240,6 @@ impl SwitcherState {
             MessageType::CyclePrev => self.on_cycle_delta(-1, snapshot, now),
             MessageType::Commit => self.on_explicit_commit(),
             MessageType::Cancel => self.on_cancel(),
-            MessageType::None => Vec::new(),
         }
     }
 
