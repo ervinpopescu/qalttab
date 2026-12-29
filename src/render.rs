@@ -1881,6 +1881,14 @@ mod tests {
     }
 
     #[test]
+    fn short_multibyte_title_fits_without_ellipsis() {
+        let mut renderer = Renderer::new(Config::default());
+        let title = "日本語のウィンドウ名😀🚀";
+
+        assert_eq!(renderer.wrap_title(title, 500.0), [title]);
+    }
+
+    #[test]
     fn long_title_wraps_onto_two_lines_and_keeps_small_screen_layout_valid() {
         let mut cfg = Config::default();
         cfg.sizes.window_size.width = 300.0;
