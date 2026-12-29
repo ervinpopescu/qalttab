@@ -158,6 +158,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bundled_config_loads_with_default_orientation() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/config.yml");
+        assert!(path.is_file(), "sample config is missing");
+        let config: Config = confy::load_path(path).expect("load sample config");
+        assert_eq!(config.ui.orientation, Config::default().ui.orientation);
+    }
+
+    #[test]
     fn default_config_has_expected_colors() {
         let cfg = Config::default();
         assert_eq!(cfg.colors.bg_color, "#1E1E2E");

@@ -35,6 +35,7 @@ sizes:
     width: 200.0
     height: 1000.0
 ui:
+  orientation: Vertical
   items:
   - icon
   - name
