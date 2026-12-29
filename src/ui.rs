@@ -16,7 +16,7 @@ use crate::qtile_rs::{QtileRsClient, SharedMruState, resolve_qtile_socket_path};
 use crate::state::SwitcherAction;
 
 pub use crate::render::truncate_window_name;
-pub use crate::state::{AppEvent, MessageType, Response, WindowEntry};
+pub use crate::state::{MessageType, Response, WindowEntry};
 
 /// Abstraction over the legacy Python Qtile IPC client.
 ///
