@@ -10,7 +10,7 @@ confy = { version = "2", default-features = false, features = ["yaml_conf"] }
 libc = { version = "0.2" }
 log = { version = "0.4" }
 png = { version = "0.18" }
-resvg = { version = "0.50", default-features = false }
+resvg = { version = "0.51", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }
 shellexpand = "3.1.2"
